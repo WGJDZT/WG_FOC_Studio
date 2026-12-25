@@ -1,25 +1,26 @@
-"""WG_FOC Studio 主窗口：双通道连接、多轴节点快切、链路健康状态栏、偏好持久化与 9 大调试页签。"""
+"""WG_FOC Studio 主窗口：左侧现代导航轨、分舱连接顶栏、多轴节点快切、胶囊状态栏与昼夜双主题。"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPushButton,
-    QSizePolicy,
     QSpinBox,
     QStatusBar,
     QTabWidget,
-    QToolBar,
     QVBoxLayout,
     QWidget,
 )
@@ -29,7 +30,9 @@ from wg_foc_studio.config import StudioSettings, load_studio_settings, save_stud
 from wg_foc_studio.protocol import KPCD_REGISTERS, BlackboxCapture
 from wg_foc_studio.reports import save_commissioning_report
 from wg_foc_studio.transport import DiscoveredDevice, list_serial_ports
+from wg_foc_studio.ui.icons import make_svg_icon, render_svg_pixmap
 from wg_foc_studio.ui.session_controller import SessionLinkHealth, StudioSession
+from wg_foc_studio.ui.theme import apply_studio_theme
 from wg_foc_studio.ui.widgets.blackbox_tab import BlackboxTab
 from wg_foc_studio.ui.widgets.calib_tab import CalibTab
 from wg_foc_studio.ui.widgets.can_mit_tab import CanMitTab
@@ -42,7 +45,7 @@ from wg_foc_studio.ui.widgets.tuning_tab import TuningTab
 
 
 class MainWindow(QMainWindow):
-    """WG_FOC Studio 顶层主窗口。"""
+    """WG_FOC Studio 顶层主窗口（左侧品牌导航轨 + 顶部分舱命令条 + 9 大专业调试工作台）。"""
 
     def __init__(
         self,
@@ -53,16 +56,18 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self.setWindowTitle(f"WG_FOC Studio v{__version__} — 永磁同步电机全栈调试与协议分析平台")
-        self.resize(1420, 880)
+        self.resize(1460, 890)
 
         self._settings_path = settings_path
         self._macros_dir = macros_dir
         self._discovered_nodes: list[DiscoveredDevice] = []
+        self._theme_mode = "dark"
         self.session = StudioSession(self)
         self._dev_tabs: list[tuple[QWidget, str]] = []
+        self._nav_buttons: dict[QWidget, QPushButton] = {}
+        self._dev_nav_widgets: list[QWidget] = []
 
-        self._build_toolbar()
-        self._build_central_tabs()
+        self._build_shell()
         self._build_statusbar()
         self._wire_signals()
 
@@ -76,93 +81,18 @@ class MainWindow(QMainWindow):
             self.conn_mode_combo.setCurrentIndex(0)
             self._toggle_connect()
 
-    def _build_toolbar(self) -> None:
-        tb = QToolBar("设备连接与安全控制")
-        tb.setMovable(False)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+    def _build_shell(self) -> None:
+        """构建左右双栏主框架：左侧品牌导航轨 + 右侧顶栏与内容区。"""
+        shell = QWidget()
+        shell_lay = QHBoxLayout(shell)
+        shell_lay.setContentsMargins(0, 0, 0, 0)
+        shell_lay.setSpacing(0)
 
-        tb.addWidget(QLabel("模式:"))
-        self.conn_mode_combo = QComboBox()
-        self.conn_mode_combo.addItem("虚拟单轴 CDFOC", "sim")
-        self.conn_mode_combo.addItem("虚拟 3 轴 RS-485", "sim_multi")
-        self.conn_mode_combo.addItem("串口 / RS-485", "serial")
-        self.conn_mode_combo.currentIndexChanged.connect(self._on_conn_mode_changed)
-        tb.addWidget(self.conn_mode_combo)
-
-        tb.addWidget(QLabel("主口:"))
-        self.port_combo = QComboBox()
-        self.port_combo.setMinimumWidth(105)
-        self.port_combo.setMaximumWidth(140)
-        tb.addWidget(self.port_combo)
-
-        self.baud_combo = QComboBox()
-        for b in (115200, 500000, 1000000, 2000000, 5000000):
-            self.baud_combo.addItem(f"{b}", b)
-        self.baud_combo.setCurrentIndex(2)
-        tb.addWidget(self.baud_combo)
-
-        tb.addWidget(QLabel("DBG_TX:"))
-        self.scope_port_combo = QComboBox()
-        self.scope_port_combo.setMinimumWidth(90)
-        self.scope_port_combo.setMaximumWidth(125)
-        tb.addWidget(self.scope_port_combo)
-
-        btn_ref = QPushButton("刷新")
-        btn_ref.clicked.connect(self.refresh_ports)
-        tb.addWidget(btn_ref)
-
-        tb.addWidget(QLabel("MAC:"))
-        self.mac_spin = QSpinBox()
-        self.mac_spin.setRange(0, 254)
-        self.mac_spin.setValue(0xFE)
-        self.mac_spin.setDisplayIntegerBase(16)
-        self.mac_spin.setPrefix("0x")
-        self.mac_spin.valueChanged.connect(self._on_mac_changed)
-        tb.addWidget(self.mac_spin)
-
-        self.btn_connect = QPushButton("连接设备")
-        self.btn_connect.setObjectName("primaryBtn")
-        self.btn_connect.clicked.connect(self._toggle_connect)
-        tb.addWidget(self.btn_connect)
-
-        self.btn_scan = QPushButton("扫描总线")
-        self.btn_scan.clicked.connect(lambda _=False: self._on_scan_bus(show_dialog=True))
-        tb.addWidget(self.btn_scan)
-
-        # 多轴节点快捷切换菜单按钮（扫描到多节点时高亮可用）
-        self.btn_nodes = QPushButton("节点 ▾")
-        self.btn_nodes.setToolTip("查看或一键切换 RS-485/CDBUS 总线上已扫描发现的电机节点")
-        self.nodes_menu = QMenu(self)
-        self.btn_nodes.setMenu(self.nodes_menu)
-        self._rebuild_nodes_menu()
-        tb.addWidget(self.btn_nodes)
-
-        tb.addSeparator()
-        tb.addWidget(QLabel("视角:"))
-        self.view_combo = QComboBox()
-        self.view_combo.addItem("开发者 (9 页)", "dev")
-        self.view_combo.addItem("使用者 (5 页)", "user")
-        self.view_combo.currentIndexChanged.connect(self._on_view_mode_changed)
-        tb.addWidget(self.view_combo)
-
-        spacer = QWidget()
-        spacer.setLayout(QHBoxLayout())
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        tb.addWidget(spacer)
-
-        self.btn_estop = QPushButton("急停 E-STOP (Esc)")
-        self.btn_estop.setObjectName("estopBtn")
-        self.btn_estop.clicked.connect(lambda _=False: self.session.emergency_stop())
-        tb.addWidget(self.btn_estop)
-
-        self._on_conn_mode_changed()
-
-    def _build_central_tabs(self) -> None:
-        container = QWidget()
-        lay = QVBoxLayout(container)
-        lay.setContentsMargins(8, 6, 8, 6)
-
+        # 实例化 9 大调试页签（保持与 self.tabs 100% API 兼容）
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("mainContentTabs")
+        self.tabs.tabBar().hide()  # 由左侧现代导航轨驱动切换，界面更简洁宽敞
+
         self.dashboard_tab = DashboardTab(self.session)
         self.scope_tab = ScopeTab(self.session)
         self.tuning_tab = TuningTab(self.session)
@@ -190,23 +120,283 @@ class MainWindow(QMainWindow):
         for w, title in self._dev_tabs:
             self.tabs.addTab(w, title)
 
-        lay.addWidget(self.tabs)
-        self.setCentralWidget(container)
+        # 左侧导航轨
+        sidebar = self._build_sidebar()
+        shell_lay.addWidget(sidebar)
+
+        # 右侧主区域：顶部连接命令条 + 页面工作台
+        right_col = QWidget()
+        right_lay = QVBoxLayout(right_col)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(0)
+
+        header = self._build_header_bar()
+        right_lay.addWidget(header)
+
+        content_wrap = QWidget()
+        cw_lay = QVBoxLayout(content_wrap)
+        cw_lay.setContentsMargins(10, 8, 10, 6)
+        cw_lay.setSpacing(0)
+        cw_lay.addWidget(self.tabs)
+        right_lay.addWidget(content_wrap, 1)
+
+        shell_lay.addWidget(right_col, 1)
+        self.setCentralWidget(shell)
+        self._sync_sidebar_selection(0)
+
+    def _build_sidebar(self) -> QFrame:
+        sb = QFrame()
+        sb.setObjectName("sidebarFrame")
+        sb.setFixedWidth(202)
+        lay = QVBoxLayout(sb)
+        lay.setContentsMargins(10, 12, 10, 10)
+        lay.setSpacing(4)
+
+        # ---- 品牌徽标区 ----
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(4, 2, 4, 8)
+        brand_row.setSpacing(9)
+        logo = QLabel()
+        logo.setPixmap(render_svg_pixmap("brand_motor", size=30))
+        logo.setFixedSize(32, 32)
+        brand_row.addWidget(logo)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        lbl_brand = QLabel("WG_FOC")
+        lbl_brand.setObjectName("brandTitle")
+        title_col.addWidget(lbl_brand)
+
+        sub_row = QHBoxLayout()
+        sub_row.setContentsMargins(0, 0, 0, 0)
+        lbl_ver = QLabel(f"Studio v{__version__}")
+        lbl_ver.setObjectName("brandSub")
+        sub_row.addWidget(lbl_ver)
+        sub_row.addStretch(1)
+        title_col.addLayout(sub_row)
+        brand_row.addLayout(title_col, 1)
+        lay.addLayout(brand_row)
+
+        # 顶部分隔线
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("background-color: #1A273E; max-height: 1px; border: none;")
+        lay.addWidget(sep)
+
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+
+        def _add_section(title: str, *, dev_only: bool = False) -> QLabel:
+            lbl = QLabel(title)
+            lbl.setObjectName("navSectionTitle")
+            lay.addWidget(lbl)
+            if dev_only:
+                self._dev_nav_widgets.append(lbl)
+            return lbl
+
+        def _add_nav(widget: QWidget, label: str, icon_name: str, *, dev_only: bool = False) -> QPushButton:
+            btn = QPushButton(f"  {label}")
+            btn.setCheckable(True)
+            btn.setProperty("navItem", True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setIcon(make_svg_icon(icon_name, size=17, color="#8BA2C2", active_color="#22D3EE"))
+            btn.setIconSize(QSize(17, 17))
+            btn.clicked.connect(lambda _=False, w=widget: self._select_tab_widget(w))
+            self._nav_group.addButton(btn)
+            self._nav_buttons[widget] = btn
+            lay.addWidget(btn)
+            if dev_only:
+                self._dev_nav_widgets.append(btn)
+            return btn
+
+        _add_section("核心监控")
+        _add_nav(self.dashboard_tab, "总控仪表盘", "dashboard")
+        _add_nav(self.scope_tab, "高速示波器 && FFT", "scope")
+
+        _add_section("整定与标定")
+        _add_nav(self.tuning_tab, "多路径调参台", "tuning")
+        _add_nav(self.calib_tab, "六步自校准 && 补偿", "calib")
+        self._btn_nav_blackbox = _add_nav(self.blackbox_tab, "故障黑匣子 (64帧)", "blackbox")
+
+        _add_section("协议与研发", dev_only=True)
+        _add_nav(self.regmap_tab, "全量寄存器表", "regmap", dev_only=True)
+        _add_nav(self.can_mit_tab, "CAN MIT 关节", "can_mit", dev_only=True)
+        _add_nav(self.iap_tab, "IAP 固件升级", "iap", dev_only=True)
+        _add_nav(self.inspector_tab, "协议抓包 && 宏脚本", "inspector", dev_only=True)
+
+        lay.addStretch(1)
+
+        # ---- 底部设备在线状态卡片 ----
+        status_card = QFrame()
+        status_card.setObjectName("sidebarStatusCard")
+        sc_lay = QVBoxLayout(status_card)
+        sc_lay.setContentsMargins(10, 8, 10, 8)
+        sc_lay.setSpacing(4)
+
+        self._lbl_side_conn = QLabel("● 未连接设备")
+        self._lbl_side_conn.setStyleSheet("color: #94A3B8; font-size: 11.5px; font-weight: 700;")
+        sc_lay.addWidget(self._lbl_side_conn)
+
+        self._lbl_side_hw = QLabel("支持 KPCD Rev4.4 / VOFA+ / CAN")
+        self._lbl_side_hw.setWordWrap(True)
+        self._lbl_side_hw.setStyleSheet("color: #64748B; font-size: 10.5px;")
+        sc_lay.addWidget(self._lbl_side_hw)
+
+        hint = QLabel("全局急停快捷键：Esc")
+        hint.setStyleSheet("color: #FB7185; font-size: 10px; font-weight: 600;")
+        sc_lay.addWidget(hint)
+        lay.addWidget(status_card)
+
+        return sb
+
+    def _build_header_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("topHeaderBar")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(12, 7, 12, 7)
+        lay.setSpacing(8)
+
+        # ---- 分舱 1：传输后端与串口配置 ----
+        g_conn = QFrame()
+        g_conn.setObjectName("headerGroup")
+        gl1 = QHBoxLayout(g_conn)
+        gl1.setContentsMargins(8, 4, 8, 4)
+        gl1.setSpacing(6)
+
+        t1 = QLabel("模式")
+        t1.setObjectName("headerTag")
+        gl1.addWidget(t1)
+        self.conn_mode_combo = QComboBox()
+        self.conn_mode_combo.addItem("虚拟单轴 CDFOC", "sim")
+        self.conn_mode_combo.addItem("虚拟 3 轴 RS-485", "sim_multi")
+        self.conn_mode_combo.addItem("串口 / RS-485", "serial")
+        self.conn_mode_combo.currentIndexChanged.connect(self._on_conn_mode_changed)
+        gl1.addWidget(self.conn_mode_combo)
+
+        t2 = QLabel("主口")
+        t2.setObjectName("headerTag")
+        gl1.addWidget(t2)
+        self.port_combo = QComboBox()
+        self.port_combo.setMinimumWidth(104)
+        self.port_combo.setMaximumWidth(132)
+        gl1.addWidget(self.port_combo)
+
+        self.baud_combo = QComboBox()
+        for b in (115200, 500000, 1000000, 2000000, 5000000):
+            self.baud_combo.addItem(f"{b}", b)
+        self.baud_combo.setCurrentIndex(2)
+        self.baud_combo.setMinimumWidth(100)
+        gl1.addWidget(self.baud_combo)
+
+        t3 = QLabel("DBG_TX")
+        t3.setObjectName("headerTag")
+        gl1.addWidget(t3)
+        self.scope_port_combo = QComboBox()
+        self.scope_port_combo.setMinimumWidth(92)
+        self.scope_port_combo.setMaximumWidth(116)
+        gl1.addWidget(self.scope_port_combo)
+
+        btn_ref = QPushButton("")
+        btn_ref.setToolTip("刷新系统串口列表")
+        btn_ref.setIcon(make_svg_icon("refresh", size=14, color="#94A3B8"))
+        btn_ref.setFixedWidth(30)
+        btn_ref.clicked.connect(self.refresh_ports)
+        gl1.addWidget(btn_ref)
+        lay.addWidget(g_conn)
+
+        # ---- 分舱 2：MAC 寻址与多轴节点快切 ----
+        g_bus = QFrame()
+        g_bus.setObjectName("headerGroup")
+        gl2 = QHBoxLayout(g_bus)
+        gl2.setContentsMargins(8, 4, 8, 4)
+        gl2.setSpacing(6)
+
+        t4 = QLabel("MAC")
+        t4.setObjectName("headerTag")
+        gl2.addWidget(t4)
+        self.mac_spin = QSpinBox()
+        self.mac_spin.setRange(0, 254)
+        self.mac_spin.setValue(0xFE)
+        self.mac_spin.setDisplayIntegerBase(16)
+        self.mac_spin.setPrefix("0x")
+        self.mac_spin.setFixedWidth(72)
+        self.mac_spin.valueChanged.connect(self._on_mac_changed)
+        gl2.addWidget(self.mac_spin)
+
+        self.btn_connect = QPushButton(" 连接设备")
+        self.btn_connect.setObjectName("primaryBtn")
+        self.btn_connect.setIcon(make_svg_icon("plug", size=14, color="#FFFFFF"))
+        self.btn_connect.clicked.connect(self._toggle_connect)
+        gl2.addWidget(self.btn_connect)
+
+        self.btn_scan = QPushButton(" 扫描")
+        self.btn_scan.setToolTip("扫描 RS-485 / CDBUS 总线上全部在线 WG_FOC 节点")
+        self.btn_scan.setIcon(make_svg_icon("radar", size=14, color="#7DD3FC"))
+        self.btn_scan.clicked.connect(lambda _=False: self._on_scan_bus(show_dialog=True))
+        gl2.addWidget(self.btn_scan)
+
+        self.btn_nodes = QPushButton(" 节点 ▾")
+        self.btn_nodes.setToolTip("查看或一键切换 RS-485/CDBUS 总线上已扫描发现的电机节点")
+        self.btn_nodes.setIcon(make_svg_icon("nodes", size=14, color="#34D399"))
+        self.nodes_menu = QMenu(self)
+        self.btn_nodes.setMenu(self.nodes_menu)
+        self._rebuild_nodes_menu()
+        gl2.addWidget(self.btn_nodes)
+        lay.addWidget(g_bus)
+
+        # ---- 分舱 3：工作台视角 + 昼夜主题切换 ----
+        g_view = QFrame()
+        g_view.setObjectName("headerGroup")
+        gl3 = QHBoxLayout(g_view)
+        gl3.setContentsMargins(8, 4, 8, 4)
+        gl3.setSpacing(6)
+
+        self.view_combo = QComboBox()
+        self.view_combo.addItem("开发者 (9 页)", "dev")
+        self.view_combo.addItem("使用者 (5 页)", "user")
+        self.view_combo.currentIndexChanged.connect(self._on_view_mode_changed)
+        gl3.addWidget(self.view_combo)
+
+        self.btn_theme = QPushButton("")
+        self.btn_theme.setToolTip("一键切换 深海曜石 (Dark) / 精密浅银 (Light) 主题")
+        self.btn_theme.setIcon(make_svg_icon("sun", size=15, color="#FBBF24"))
+        self.btn_theme.setFixedWidth(30)
+        self.btn_theme.clicked.connect(self.toggle_theme)
+        gl3.addWidget(self.btn_theme)
+        lay.addWidget(g_view)
+
+        lay.addStretch(1)
+
+        # ---- 右侧工业级急停按钮 ----
+        self.btn_estop = QPushButton(" 急停 E-STOP (Esc)")
+        self.btn_estop.setObjectName("estopBtn")
+        self.btn_estop.setIcon(make_svg_icon("estop", size=16, color="#FFFFFF"))
+        self.btn_estop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_estop.clicked.connect(lambda _=False: self.session.emergency_stop())
+        lay.addWidget(self.btn_estop)
+
+        self._on_conn_mode_changed()
+        return bar
 
     def _build_statusbar(self) -> None:
         sb = QStatusBar(self)
         self.setStatusBar(sb)
 
         self.lbl_link_health = QLabel("链路: 待机")
-        self.lbl_link_health.setStyleSheet("color: #94A3B8; padding-right: 14px;")
+        self.lbl_link_health.setObjectName("statusPill")
         sb.addPermanentWidget(self.lbl_link_health)
 
         self.lbl_conn_badge = QLabel("● 未连接")
-        self.lbl_conn_badge.setStyleSheet("color: #94A3B8; font-weight: 700; padding-right: 12px;")
+        self.lbl_conn_badge.setObjectName("statusPill")
+        self.lbl_conn_badge.setStyleSheet(
+            "background-color: #111C31; border: 1px solid #243654; border-radius: 10px; "
+            "padding: 2px 11px; color: #94A3B8; font-weight: 700;"
+        )
         sb.addPermanentWidget(self.lbl_conn_badge)
-        sb.showMessage("就绪 — 可直接选择【虚拟 CDFOC 仿真】免硬件体验全部功能，或选择真实串口连接驱动板。")
+        sb.showMessage("就绪 — 可直接选择【虚拟 3 轴 RS-485】或【虚拟单轴 CDFOC】免硬件体验全部功能，或选择真实串口连接驱动板。")
 
     def _wire_signals(self) -> None:
+        self.tabs.currentChanged.connect(self._sync_sidebar_selection)
         self.session.connectedChanged.connect(self._on_connected_changed)
         self.session.linkHealthUpdated.connect(self._on_link_health_updated)
         self.session.statusMessage.connect(lambda m: self.statusBar().showMessage(m, 8000))
@@ -214,6 +404,28 @@ class MainWindow(QMainWindow):
         self.session.blackboxCaptured.connect(self._on_blackbox_captured)
         self.scope_tab.applyNotchFrequencyRequested.connect(self._on_apply_notch_from_scope)
         self.dashboard_tab.exportReportRequested.connect(lambda: self.export_commissioning_report())
+
+    def _select_tab_widget(self, widget: QWidget) -> None:
+        idx = self.tabs.indexOf(widget)
+        if idx != -1:
+            self.tabs.setCurrentIndex(idx)
+
+    def _sync_sidebar_selection(self, idx: int) -> None:
+        w = self.tabs.widget(idx)
+        btn = self._nav_buttons.get(w)
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+
+    def toggle_theme(self) -> None:
+        """一键切换深海曜石 Dark / 精密浅银 Light 主题并刷新按钮图标。"""
+        self._theme_mode = "light" if self._theme_mode == "dark" else "dark"
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            apply_studio_theme(app, mode=self._theme_mode)
+        if self._theme_mode == "dark":
+            self.btn_theme.setIcon(make_svg_icon("sun", size=15, color="#FBBF24"))
+        else:
+            self.btn_theme.setIcon(make_svg_icon("moon", size=15, color="#0369A1"))
 
     def _restore_user_settings(self) -> None:
         cfg = load_studio_settings(self._settings_path)
@@ -271,12 +483,13 @@ class MainWindow(QMainWindow):
         if self.session.is_connected:
             tag = "[3轴仿真]" if self.session.virtual_bus is not None else ("[仿真]" if self.session.is_simulated else "[实机]")
             self.lbl_conn_badge.setText(f"● 已连接 {tag} 0x{mac:02X}")
+            self._lbl_side_conn.setText(f"● 在线 {tag} · 0x{mac:02X}")
 
     def refresh_ports(self) -> None:
         ports = list_serial_ports()
         self.port_combo.clear()
         self.scope_port_combo.clear()
-        self.scope_port_combo.addItem("不使用独立副口", "")
+        self.scope_port_combo.addItem("不启用", "")
         if not ports:
             self.port_combo.addItem("(未检测到串口)", "")
         else:
@@ -301,7 +514,7 @@ class MainWindow(QMainWindow):
             else:
                 port = str(self.port_combo.currentData() or "")
                 if not port:
-                    self._on_error("未检测到可用串口，请插入 USB-RS485/串口模块后点击【刷新】，或切换至虚拟仿真模式。")
+                    self._on_error("未检测到可用串口，请插入 USB-RS485/串口模块后点击刷新，或切换至虚拟仿真模式。")
                     return
                 baud = int(self.baud_combo.currentData() or 1000000)
                 sport = str(self.scope_port_combo.currentData() or "")
@@ -311,25 +524,42 @@ class MainWindow(QMainWindow):
 
     def _on_connected_changed(self, connected: bool, info: str) -> None:
         if connected:
-            self.btn_connect.setText("断开连接")
+            self.btn_connect.setText(" 断开连接")
             self.btn_connect.setObjectName("warnBtn")
             tag = "[3轴仿真]" if self.session.virtual_bus is not None else ("[仿真]" if self.session.is_simulated else "[实机]")
-            self.lbl_conn_badge.setText(f"● 已连接 {tag} 0x{self.mac_spin.value():02X}")
-            self.lbl_conn_badge.setStyleSheet("color: #4ADE80; font-weight: 700; padding-right: 12px;")
+            mac = self.mac_spin.value()
+            self.lbl_conn_badge.setText(f"● 已连接 {tag} 0x{mac:02X}")
+            self.lbl_conn_badge.setStyleSheet(
+                "background-color: rgba(16, 185, 129, 0.16); border: 1px solid #10B981; border-radius: 10px; "
+                "padding: 2px 11px; color: #34D399; font-weight: 700;"
+            )
+            self._lbl_side_conn.setText(f"● 在线 {tag} · 0x{mac:02X}")
+            self._lbl_side_conn.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 700;")
+            self._lbl_side_hw.setText(info[:52] if info else "CDFOC v4.3.1 驱动器")
+
             if self.session.virtual_bus is not None:
                 self._discovered_nodes = self.session.scan_bus()
             else:
-                self._discovered_nodes = [DiscoveredDevice(mac=self.mac_spin.value(), info=info)]
+                self._discovered_nodes = [DiscoveredDevice(mac=mac, info=info)]
             self._rebuild_nodes_menu()
             # 连接成功后自动同步一次调参页参数
             self.tuning_tab.read_all_from_device()
         else:
-            self.btn_connect.setText("连接设备")
+            self.btn_connect.setText(" 连接设备")
             self.btn_connect.setObjectName("primaryBtn")
             self.lbl_conn_badge.setText("● 未连接")
-            self.lbl_conn_badge.setStyleSheet("color: #94A3B8; font-weight: 700; padding-right: 12px;")
+            self.lbl_conn_badge.setStyleSheet(
+                "background-color: #111C31; border: 1px solid #243654; border-radius: 10px; "
+                "padding: 2px 11px; color: #94A3B8; font-weight: 700;"
+            )
             self.lbl_link_health.setText("链路: 待机")
-            self.lbl_link_health.setStyleSheet("color: #94A3B8; padding-right: 14px;")
+            self.lbl_link_health.setStyleSheet(
+                "background-color: #111C31; border: 1px solid #223452; border-radius: 10px; "
+                "padding: 2px 10px; color: #94A3B8; font-weight: 600;"
+            )
+            self._lbl_side_conn.setText("● 未连接设备")
+            self._lbl_side_conn.setStyleSheet("color: #94A3B8; font-size: 11.5px; font-weight: 700;")
+            self._lbl_side_hw.setText("支持 KPCD Rev4.4 / VOFA+ / CAN")
         self.btn_connect.style().unpolish(self.btn_connect)
         self.btn_connect.style().polish(self.btn_connect)
 
@@ -381,21 +611,29 @@ class MainWindow(QMainWindow):
         st = health.stats
         err_total = st.timeout_count + st.crc_errors
         self.lbl_link_health.setText(
-            f"RTT: {st.avg_rtt_ms:.1f} ms | 轮询: {health.poll_hz:.1f} Hz | "
-            f"VOFA+: {health.vofa_hz:.0f} Hz | 误码/超时: {err_total}"
+            f"RTT: {st.avg_rtt_ms:.1f} ms  ·  轮询: {health.poll_hz:.1f} Hz  ·  "
+            f"VOFA+: {health.vofa_hz:.0f} Hz  ·  误码: {err_total}"
         )
-        color = "#F59E0B" if err_total > 0 else "#93C5FD"
-        self.lbl_link_health.setStyleSheet(f"color: {color}; font-weight: 600; padding-right: 14px;")
+        if err_total > 0:
+            self.lbl_link_health.setStyleSheet(
+                "background-color: rgba(245, 158, 11, 0.14); border: 1px solid #F59E0B; border-radius: 10px; "
+                "padding: 2px 10px; color: #FBBF24; font-weight: 700;"
+            )
+        else:
+            self.lbl_link_health.setStyleSheet(
+                "background-color: #111C31; border: 1px solid #223759; border-radius: 10px; "
+                "padding: 2px 10px; color: #7DD3FC; font-weight: 600;"
+            )
 
     def _rebuild_nodes_menu(self) -> None:
         self.nodes_menu.clear()
         if not self._discovered_nodes:
-            act = QAction("(点击【扫描总线】发现节点)", self)
+            act = QAction("(点击【扫描】发现总线节点)", self)
             act.setEnabled(False)
             self.nodes_menu.addAction(act)
-            self.btn_nodes.setText("节点 ▾")
+            self.btn_nodes.setText(" 节点 ▾")
             return
-        self.btn_nodes.setText(f"节点({len(self._discovered_nodes)}) ▾")
+        self.btn_nodes.setText(f" 节点({len(self._discovered_nodes)}) ▾")
         for dev in self._discovered_nodes:
             short_info = dev.info[:44] + ("…" if len(dev.info) > 44 else "")
             act = QAction(f"MAC 0x{dev.mac:02X} — {short_info}", self)
@@ -409,6 +647,7 @@ class MainWindow(QMainWindow):
                 info = self.session.client.query_info(mac=mac)
                 self.session.client.refresh_cur_scale()
                 self.tuning_tab.read_all_from_device()
+                self._lbl_side_hw.setText(info[:52])
                 self.statusBar().showMessage(f"已切换至总线节点 0x{mac:02X} | {info}", 6000)
             except Exception as exc:
                 self._on_error(f"切换节点 0x{mac:02X} 失败: {exc}")
@@ -444,13 +683,19 @@ class MainWindow(QMainWindow):
                 self.tabs.addTab(w, title)
             elif not is_dev and idx != -1:
                 self.tabs.removeTab(idx)
+        for nw in self._dev_nav_widgets:
+            nw.setVisible(is_dev)
+        self._sync_sidebar_selection(self.tabs.currentIndex())
 
     def _on_blackbox_captured(self, cap: BlackboxCapture) -> None:
+        cnt = self.blackbox_tab.history_count
         idx = self.tabs.indexOf(self.blackbox_tab)
         if idx != -1:
-            self.tabs.setTabText(idx, f"🔥 故障黑匣子 ({self.blackbox_tab.history_count}次)")
+            self.tabs.setTabText(idx, f"🔥 故障黑匣子 ({cnt}次)")
+        self._btn_nav_blackbox.setText(f"  故障黑匣子  [{cnt}]")
+        self._btn_nav_blackbox.setIcon(make_svg_icon("blackbox", size=17, color="#FB7185", active_color="#FCA5A5"))
         self.statusBar().showMessage(
-            f"🔥 已自动捕获 {len(cap.frames)} 帧故障黑匣子录波！点击【故障黑匣子】页签查看事故回放。",
+            f"🔥 已自动捕获 {len(cap.frames)} 帧故障黑匣子录波！点击左侧【故障黑匣子】查看事故回放。",
             10000,
         )
 

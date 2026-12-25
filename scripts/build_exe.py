@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
 
 def main() -> int:
+    assets_arg = f"wg_foc_studio/ui/assets{os.pathsep}wg_foc_studio/ui/assets"
     cmd = [
         sys.executable,
         "-m",
@@ -16,6 +18,8 @@ def main() -> int:
         "--windowed",
         "--onefile",
         "--clean",
+        "--add-data",
+        assets_arg,
         "--collect-submodules",
         "pyqtgraph",
         "wg_foc_studio/__main__.py",

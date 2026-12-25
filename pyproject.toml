@@ -33,6 +33,9 @@ wg-foc-cli = "wg_foc_studio.cli:main"
 [tool.setuptools.packages.find]
 include = ["wg_foc_studio*"]
 
+[tool.setuptools.package-data]
+"wg_foc_studio.ui" = ["assets/*.svg"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"

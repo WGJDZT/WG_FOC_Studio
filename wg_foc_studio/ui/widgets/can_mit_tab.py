@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from wg_foc_studio.protocol import CanMitCommand, CanMitConfig, pack_mit_command
 from wg_foc_studio.transport import CanMitSession
+from wg_foc_studio.ui.theme import style_plot_widget
 
 
 class CanMitTab(QWidget):
@@ -129,12 +130,14 @@ class CanMitTab(QWidget):
         fl.addRow(self.lbl_fb)
         body.addWidget(left, 4)
 
-        self.plot = pg.PlotWidget(title="MIT 关节实时反馈曲线（位置 rad / 速度 rad/s / 力矩 N·m）")
-        self.plot.showGrid(x=True, y=True, alpha=0.25)
-        self.plot.addLegend(offset=(8, 8))
-        self.c_pos = self.plot.plot([], [], pen=pg.mkPen("#38BDF8", width=2), name="位置 (rad)")
-        self.c_vel = self.plot.plot([], [], pen=pg.mkPen("#22C55E", width=2), name="速度 (rad/s)")
-        self.c_trq = self.plot.plot([], [], pen=pg.mkPen("#F59E0B", width=2), name="力矩 (N·m)")
+        self.plot = pg.PlotWidget()
+        style_plot_widget(self.plot, title="MIT 关节实时反馈曲线（位置 rad / 速度 rad/s / 力矩 N·m）")
+        leg = self.plot.addLegend(offset=(10, 8))
+        leg.setBrush(pg.mkBrush(10, 17, 32, 185))
+        leg.setPen(pg.mkPen("#1F3252"))
+        self.c_pos = self.plot.plot([], [], pen=pg.mkPen("#00E5FF", width=2.0), name="位置 (rad)")
+        self.c_vel = self.plot.plot([], [], pen=pg.mkPen("#10F5A0", width=2.0), name="速度 (rad/s)")
+        self.c_trq = self.plot.plot([], [], pen=pg.mkPen("#FFB020", width=2.0), name="力矩 (N·m)")
         body.addWidget(self.plot, 6)
 
         root.addLayout(body, 1)

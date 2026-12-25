@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -33,7 +34,7 @@ from wg_foc_studio.analysis import (
 )
 from wg_foc_studio.protocol import KPCD_STATE_SPEED, RAD_TO_COUNTS, TelemetrySnapshot
 from wg_foc_studio.ui.session_controller import StudioSession
-from wg_foc_studio.ui.theme import SCOPE_COLORS
+from wg_foc_studio.ui.theme import SCOPE_COLORS, make_area_brush, style_plot_widget
 
 VOFA_DEFAULT_NAMES = ("CH0: Id (A)", "CH1: Iq (A)", "CH2: 电角度 (rad)", "CH3: 转速 (rad/s)", "CH4", "CH5", "CH6", "CH7")
 KPCD_TEL_NAMES = ("Iq (A)", "Id (A)", "转速 (rad/s)", "位置 (rev)", "母线电压 (V)", "电机温度 (°C)")
@@ -89,10 +90,16 @@ class ScopeTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setContentsMargins(2, 2, 2, 2)
         root.setSpacing(6)
 
-        # ---- 1. 顶部数据源、窗长与边沿触发控制栏 ----
-        bar = QHBoxLayout()
+        # ---- 1. 顶部紧凑工具条卡片（数据源 + 窗长 + 触发控制 + 采样率徽章） ----
+        toolbar_card = QFrame()
+        toolbar_card.setObjectName("surfaceCard")
+        bar = QHBoxLayout(toolbar_card)
+        bar.setContentsMargins(10, 6, 10, 6)
+        bar.setSpacing(6)
+
         bar.addWidget(QLabel("数据源:"))
         self.src_combo = QComboBox()
         self.src_combo.addItem("PB10 DBG_TX (VOFA+ JustFloat)", "vofa")
@@ -116,11 +123,10 @@ class ScopeTab(QWidget):
         self.btn_clear.clicked.connect(self.clear_buffers)
         bar.addWidget(self.btn_clear)
 
-        self.chk_cursor = QCheckBox("游标(Δt/Δy)")
+        self.chk_cursor = QCheckBox("游标 Δt/Δy")
         self.chk_cursor.toggled.connect(self._toggle_cursors)
         bar.addWidget(self.chk_cursor)
 
-        # 边沿触发单次捕获控件组
         bar.addWidget(QLabel("触发:"))
         self.trig_mode_combo = QComboBox()
         self.trig_mode_combo.addItem("自由连续 (Auto)", "auto")
@@ -139,7 +145,7 @@ class ScopeTab(QWidget):
         self.trig_level_spin.setRange(-500.0, 500.0)
         self.trig_level_spin.setDecimals(2)
         self.trig_level_spin.setValue(5.0)
-        self.trig_level_spin.setMaximumWidth(78)
+        self.trig_level_spin.setMaximumWidth(74)
         bar.addWidget(self.trig_level_spin)
 
         self.btn_arm_trig = QPushButton("待命 Arm")
@@ -147,7 +153,10 @@ class ScopeTab(QWidget):
         bar.addWidget(self.btn_arm_trig)
 
         self.lbl_trig_state = QLabel("AUTO")
-        self.lbl_trig_state.setStyleSheet("color: #94A3B8; font-weight: 700;")
+        self.lbl_trig_state.setStyleSheet(
+            "background-color: #111C31; border: 1px solid #243654; border-radius: 5px; "
+            "padding: 2px 7px; color: #94A3B8; font-size: 11px; font-weight: 700;"
+        )
         bar.addWidget(self.lbl_trig_state)
 
         self.btn_export = QPushButton("导出 CSV")
@@ -156,17 +165,26 @@ class ScopeTab(QWidget):
 
         bar.addStretch(1)
         self.lbl_rate = QLabel("采样率: -- Hz")
-        self.lbl_rate.setStyleSheet("color: #93C5FD; font-weight: 600;")
+        self.lbl_rate.setStyleSheet(
+            "background-color: rgba(0, 229, 255, 0.10); border: 1px solid rgba(0, 229, 255, 0.30); "
+            "border-radius: 10px; padding: 2px 10px; color: #38BDF8; font-size: 11.5px; font-weight: 700;"
+        )
         bar.addWidget(self.lbl_rate)
-        root.addLayout(bar)
+        root.addWidget(toolbar_card)
 
-        # ---- 2. 通道开关行 ----
+        # ---- 2. 通道开关胶囊行 ----
         ch_row = QHBoxLayout()
+        ch_row.setSpacing(6)
         self.ch_checks: list[QCheckBox] = []
         for i in range(8):
             cb = QCheckBox(VOFA_DEFAULT_NAMES[i])
             cb.setChecked(i < 4)
-            cb.setStyleSheet(f"color: {SCOPE_COLORS[i]}; font-weight: 600;")
+            col = SCOPE_COLORS[i]
+            cb.setStyleSheet(
+                f"QCheckBox {{ color: {col}; font-weight: 700; font-size: 11.5px; "
+                f"background-color: #0E172A; border: 1px solid #1E2E4A; border-radius: 6px; padding: 3px 8px; }}"
+                f"QCheckBox:hover {{ border-color: {col}; }}"
+            )
             ch_row.addWidget(cb)
             self.ch_checks.append(cb)
         ch_row.addStretch(1)
@@ -176,24 +194,28 @@ class ScopeTab(QWidget):
         splitter = QSplitter(Qt.Orientation.Vertical)
 
         # 上半区：主时域示波器
-        self.plot = pg.PlotWidget(title="实时时域波形示波器")
-        self.plot.showGrid(x=True, y=True, alpha=0.25)
-        self.plot.addLegend(offset=(10, 10))
+        self.plot = pg.PlotWidget()
+        style_plot_widget(self.plot, title="实时时域波形示波器（VOFA+ JustFloat 200 Hz / KPCD）")
+        legend = self.plot.addLegend(offset=(12, 10), colCount=2)
+        legend.setBrush(pg.mkBrush(10, 17, 32, 195))
+        legend.setPen(pg.mkPen("#1F3252"))
         self.plot.setLabel("bottom", "时间", units="s")
         self.plot.setLabel("left", "物理量")
         self.curves: list[pg.PlotDataItem] = []
         for i in range(8):
-            pen = pg.mkPen(color=SCOPE_COLORS[i], width=2)
-            self.curves.append(self.plot.plot([], [], pen=pen, name=VOFA_DEFAULT_NAMES[i]))
+            pen = pg.mkPen(color=SCOPE_COLORS[i], width=2.0)
+            # 仅默认激活的前 4 通道注入图例，避免 8 条图例挡住波形起点
+            name = VOFA_DEFAULT_NAMES[i] if i < 4 else None
+            self.curves.append(self.plot.plot([], [], pen=pen, name=name))
 
         # 可拖拽测量游标 + 阶跃目标虚线 + 边沿触发定位线
-        self.cursor_a = pg.InfiniteLine(pos=0.0, angle=90, movable=True, pen=pg.mkPen("#FACC15", style=Qt.PenStyle.DashLine))
-        self.cursor_b = pg.InfiniteLine(pos=1.0, angle=90, movable=True, pen=pg.mkPen("#F472B6", style=Qt.PenStyle.DashLine))
+        self.cursor_a = pg.InfiniteLine(pos=0.0, angle=90, movable=True, pen=pg.mkPen("#FACC15", width=1.6, style=Qt.PenStyle.DashLine))
+        self.cursor_b = pg.InfiniteLine(pos=1.0, angle=90, movable=True, pen=pg.mkPen("#F472B6", width=1.6, style=Qt.PenStyle.DashLine))
         self.step_ref_line = pg.InfiniteLine(
-            pos=0.0, angle=0, movable=False, pen=pg.mkPen("#4ADE80", width=1.5, style=Qt.PenStyle.DotLine)
+            pos=0.0, angle=0, movable=False, pen=pg.mkPen("#10F5A0", width=1.5, style=Qt.PenStyle.DotLine)
         )
         self.trig_vline = pg.InfiniteLine(
-            pos=0.0, angle=90, movable=False, pen=pg.mkPen("#C084FC", width=2, style=Qt.PenStyle.DashLine)
+            pos=0.0, angle=90, movable=False, pen=pg.mkPen("#C084FC", width=2.0, style=Qt.PenStyle.DashLine)
         )
         for ln in (self.cursor_a, self.cursor_b, self.step_ref_line, self.trig_vline):
             ln.setVisible(False)
@@ -208,6 +230,8 @@ class ScopeTab(QWidget):
         # 子页 1: FFT 共振峰检测 + 一键速度阶跃自测
         tab_fft = QWidget()
         dsp_lay = QVBoxLayout(tab_fft)
+        dsp_lay.setContentsMargins(8, 8, 8, 8)
+        dsp_lay.setSpacing(6)
         dsp_ctrl = QHBoxLayout()
         dsp_ctrl.addWidget(QLabel("分析通道:"))
         self.dsp_ch_combo = QComboBox()
@@ -244,26 +268,34 @@ class ScopeTab(QWidget):
 
         dsp_ctrl.addStretch(1)
         self.lbl_cursor = QLabel("游标: 未启用")
-        self.lbl_cursor.setStyleSheet("color: #FDE047; font-weight: 600;")
+        self.lbl_cursor.setStyleSheet("color: #FDE047; font-weight: 700;")
         dsp_ctrl.addWidget(self.lbl_cursor)
         dsp_lay.addLayout(dsp_ctrl)
 
         self.lbl_dsp_result = QLabel("提示：点击【计算 FFT 频谱】定位谐振峰后可一键填入二阶陷波器，或点击【一键速度阶跃自测】自动验收。")
-        self.lbl_dsp_result.setStyleSheet("color: #CBD5E1;")
+        self.lbl_dsp_result.setStyleSheet("color: #93C5FD; font-weight: 600;")
         dsp_lay.addWidget(self.lbl_dsp_result)
 
         self.fft_plot = pg.PlotWidget()
         self.fft_plot.setMinimumHeight(130)
-        self.fft_plot.showGrid(x=True, y=True, alpha=0.25)
+        style_plot_widget(self.fft_plot, title="Hann 窗单边功率谱密度 (FFT)")
         self.fft_plot.setLabel("bottom", "频率", units="Hz")
         self.fft_plot.setLabel("left", "幅值", units="dB")
-        self.fft_curve = self.fft_plot.plot([], [], pen=pg.mkPen("#38BDF8", width=1.8))
+        self.fft_curve = self.fft_plot.plot(
+            [],
+            [],
+            pen=pg.mkPen("#00E5FF", width=2.0),
+            fillLevel=-100.0,
+            brush=make_area_brush("#00E5FF", 40),
+        )
         dsp_lay.addWidget(self.fft_plot, 1)
         self.analyzer_tabs.addTab(tab_fft, "FFT 共振峰 && 阶跃自测")
 
         # 子页 2: dq 电流矢量圆 & 线性霍尔 Clarke α-β 相平面
         tab_xy = QWidget()
         xy_root = QVBoxLayout(tab_xy)
+        xy_root.setContentsMargins(8, 8, 8, 8)
+        xy_root.setSpacing(6)
         xy_bar = QHBoxLayout()
         xy_bar.addWidget(QLabel("电流限幅圆半径 I_max (A):"))
         self.xy_imax_spin = QDoubleSpinBox()
@@ -273,27 +305,52 @@ class ScopeTab(QWidget):
         xy_bar.addWidget(self.xy_imax_spin)
         xy_bar.addStretch(1)
         self.lbl_xy_info = QLabel("电流矢量 |Is| = 0.00 A | 霍尔圆度诊断：等待采样")
-        self.lbl_xy_info.setStyleSheet("color: #93C5FD; font-weight: 600;")
+        self.lbl_xy_info.setStyleSheet(
+            "background-color: #0E172A; border: 1px solid #1E2E4A; border-radius: 6px; "
+            "padding: 3px 10px; color: #7DD3FC; font-weight: 700;"
+        )
         xy_bar.addWidget(self.lbl_xy_info)
         xy_root.addLayout(xy_bar)
 
         xy_plots = QHBoxLayout()
-        self.dq_plot = pg.PlotWidget(title="d-q 电流矢量轨迹与电流限幅圆 (Id vs Iq)")
+        xy_plots.setSpacing(10)
+
+        self.dq_plot = pg.PlotWidget()
+        style_plot_widget(self.dq_plot, title="d-q 电流空间矢量轨迹与 I_max 限幅圆")
         self.dq_plot.setAspectLocked(True)
-        self.dq_plot.showGrid(x=True, y=True, alpha=0.25)
         self.dq_plot.setLabel("bottom", "Id", units="A")
         self.dq_plot.setLabel("left", "Iq", units="A")
-        self.dq_circle_curve = self.dq_plot.plot([], [], pen=pg.mkPen("#F59E0B", width=1.4, style=Qt.PenStyle.DashLine))
-        self.dq_trail_curve = self.dq_plot.plot([], [], pen=pg.mkPen("#38BDF8", width=1.6))
-        self.dq_head_pt = self.dq_plot.plot([], [], pen=None, symbol="o", symbolSize=8, symbolBrush="#22C55E")
+        # 坐标原点十字准星 + 50% 内环参考圆 + 100% 限幅圆
+        self.dq_plot.addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#1E314E", width=1)))
+        self.dq_plot.addItem(pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen("#1E314E", width=1)))
+        self.dq_inner_circle = self.dq_plot.plot([], [], pen=pg.mkPen("#24395C", width=1.1, style=Qt.PenStyle.DotLine))
+        self.dq_circle_curve = self.dq_plot.plot([], [], pen=pg.mkPen("#FFB020", width=1.8, style=Qt.PenStyle.DashLine))
+        self.dq_vec_ray = self.dq_plot.plot([], [], pen=pg.mkPen("#10F5A0", width=2.4))
+        self.dq_trail_curve = self.dq_plot.plot([], [], pen=pg.mkPen("#00E5FF", width=1.8))
+        self.dq_head_pt = self.dq_plot.plot(
+            [], [], pen=pg.mkPen("#FFFFFF", width=1.5), symbol="o", symbolSize=10, symbolBrush="#10F5A0"
+        )
         xy_plots.addWidget(self.dq_plot, 1)
 
-        self.hall_xy_plot = pg.PlotWidget(title="线性霍尔 Clarke α-β 李萨如圆（检查偏置/偏心/饱和）")
+        self.hall_xy_plot = pg.PlotWidget()
+        style_plot_widget(self.hall_xy_plot, title="线性霍尔 Clarke α-β 李萨如圆（偏心/饱和诊断）")
         self.hall_xy_plot.setAspectLocked(True)
-        self.hall_xy_plot.showGrid(x=True, y=True, alpha=0.25)
         self.hall_xy_plot.setLabel("bottom", "Hall α (counts)")
         self.hall_xy_plot.setLabel("left", "Hall β (counts)")
-        self.hall_xy_curve = self.hall_xy_plot.plot([], [], pen=pg.mkPen("#A855F7", width=1.6))
+        self.hall_xy_plot.addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#1E314E", width=1)))
+        self.hall_xy_plot.addItem(pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen("#1E314E", width=1)))
+        self.hall_ref_circle = self.hall_xy_plot.plot(
+            [], [], pen=pg.mkPen("#00E5FF", width=1.4, style=Qt.PenStyle.DashLine)
+        )
+        self.hall_xy_curve = self.hall_xy_plot.plot(
+            [],
+            [],
+            pen=pg.mkPen("#A78BFA", width=1.3),
+            symbol="o",
+            symbolSize=5,
+            symbolPen=None,
+            symbolBrush="#C084FC",
+        )
         xy_plots.addWidget(self.hall_xy_plot, 1)
         xy_root.addLayout(xy_plots, 1)
         self._update_imax_circle()
@@ -302,6 +359,8 @@ class ScopeTab(QWidget):
         # 子页 3: 一键闭环扫频实测 Bode 带宽
         tab_bode = QWidget()
         bd_root = QVBoxLayout(tab_bode)
+        bd_root.setContentsMargins(8, 8, 8, 8)
+        bd_root.setSpacing(6)
         bd_bar = QHBoxLayout()
         bd_bar.addWidget(QLabel("扫频幅值 (rad/s):"))
         self.bode_amp_spin = QDoubleSpinBox()
@@ -326,42 +385,75 @@ class ScopeTab(QWidget):
         bd_bar.addWidget(self.btn_run_bode)
 
         bd_bar.addStretch(1)
-        self.lbl_bode_result = QLabel("待测：点击左侧按钮将执行 2.2s 线性 Chirp 扫频，直接测出真实 -3 dB 闭环带宽与谐振峰 Mr。")
-        self.lbl_bode_result.setStyleSheet("color: #93C5FD; font-weight: 600;")
+        self.lbl_bode_result = QLabel("待测：点击左侧按钮执行 Chirp 扫频，直接测出真实 -3 dB 闭环带宽与谐振峰 Mr。")
+        self.lbl_bode_result.setStyleSheet(
+            "background-color: #0E172A; border: 1px solid #1E2E4A; border-radius: 6px; "
+            "padding: 3px 10px; color: #7DD3FC; font-weight: 700;"
+        )
         bd_bar.addWidget(self.lbl_bode_result)
         bd_root.addLayout(bd_bar)
 
         bd_plots = QHBoxLayout()
-        self.bode_mag_plot = pg.PlotWidget(title="实测闭环幅频特性 |H(jω)| (dB)")
-        self.bode_mag_plot.showGrid(x=True, y=True, alpha=0.25)
+        bd_plots.setSpacing(10)
+        self.bode_mag_plot = pg.PlotWidget()
+        style_plot_widget(self.bode_mag_plot, title="实测闭环幅频特性 |H(jω)| (dB)")
         self.bode_mag_plot.setLabel("bottom", "频率", units="Hz")
         self.bode_mag_plot.setLabel("left", "增益", units="dB")
-        self.bode_mag_curve = self.bode_mag_plot.plot([], [], pen=pg.mkPen("#38BDF8", width=2))
+        self.bode_mag_curve = self.bode_mag_plot.plot(
+            [],
+            [],
+            pen=pg.mkPen("#00E5FF", width=2.2),
+            symbol="o",
+            symbolSize=5,
+            symbolPen=None,
+            symbolBrush="#7DD3FC",
+            fillLevel=-20.0,
+            brush=make_area_brush("#00E5FF", 38),
+        )
         self.bode_3db_line = pg.InfiniteLine(
-            pos=-3.0, angle=0, movable=False, pen=pg.mkPen("#F59E0B", style=Qt.PenStyle.DashLine)
+            pos=-3.0,
+            angle=0,
+            movable=False,
+            pen=pg.mkPen("#FFB020", width=1.6, style=Qt.PenStyle.DashLine),
+            label="-3 dB",
+            labelOpts={"position": 0.92, "color": "#FFB020"},
         )
         self.bode_mag_plot.addItem(self.bode_3db_line)
         bd_plots.addWidget(self.bode_mag_plot, 1)
 
-        self.bode_phase_plot = pg.PlotWidget(title="实测闭环相频特性 ∠H(jω) (°)")
-        self.bode_phase_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.bode_phase_plot = pg.PlotWidget()
+        style_plot_widget(self.bode_phase_plot, title="实测闭环相频特性 ∠H(jω) (°)")
         self.bode_phase_plot.setLabel("bottom", "频率", units="Hz")
         self.bode_phase_plot.setLabel("left", "相位", units="deg")
-        self.bode_phase_curve = self.bode_phase_plot.plot([], [], pen=pg.mkPen("#F43F5E", width=2))
+        self.bode_phase_curve = self.bode_phase_plot.plot(
+            [],
+            [],
+            pen=pg.mkPen("#FF4D8D", width=2.2),
+            symbol="o",
+            symbolSize=5,
+            symbolPen=None,
+            symbolBrush="#FDA4AF",
+            fillLevel=-220.0,
+            brush=make_area_brush("#FF4D8D", 32),
+        )
         bd_plots.addWidget(self.bode_phase_plot, 1)
         bd_root.addLayout(bd_plots, 1)
         self.analyzer_tabs.addTab(tab_bode, "闭环扫频测 Bode 带宽")
 
         splitter.addWidget(self.analyzer_tabs)
         splitter.setStretchFactor(0, 5)
-        splitter.setStretchFactor(1, 3)
-        splitter.setSizes([430, 270])
+        splitter.setStretchFactor(1, 4)
+        splitter.setSizes([380, 310])
         root.addWidget(splitter, 1)
 
     def _update_imax_circle(self) -> None:
         r = self.xy_imax_spin.value()
-        theta = np.linspace(0.0, 2.0 * math.pi, 129)
+        theta = np.linspace(0.0, 2.0 * math.pi, 161)
         self.dq_circle_curve.setData(r * np.cos(theta), r * np.sin(theta))
+        self.dq_inner_circle.setData(0.5 * r * np.cos(theta), 0.5 * r * np.sin(theta))
+        pad = r * 1.28
+        self.dq_plot.setXRange(-pad, pad, padding=0.0)
+        self.dq_plot.setYRange(-pad, pad, padding=0.0)
 
     def _on_source_changed(self) -> None:
         self.clear_buffers()
@@ -380,7 +472,10 @@ class ScopeTab(QWidget):
             self._trig_fired = False
             self.trig_vline.setVisible(False)
             self.lbl_trig_state.setText("AUTO")
-            self.lbl_trig_state.setStyleSheet("color: #94A3B8; font-weight: 700;")
+            self.lbl_trig_state.setStyleSheet(
+                "background-color: #111C31; border: 1px solid #243654; border-radius: 5px; "
+                "padding: 2px 7px; color: #94A3B8; font-size: 11px; font-weight: 700;"
+            )
         else:
             self.arm_trigger()
 
@@ -398,7 +493,10 @@ class ScopeTab(QWidget):
         if self._paused:
             self.btn_pause.setChecked(False)
         self.lbl_trig_state.setText("WAIT ⏳")
-        self.lbl_trig_state.setStyleSheet("color: #FACC15; font-weight: 700;")
+        self.lbl_trig_state.setStyleSheet(
+            "background-color: rgba(245, 158, 11, 0.18); border: 1px solid #F59E0B; border-radius: 5px; "
+            "padding: 2px 7px; color: #FDE047; font-size: 11px; font-weight: 700;"
+        )
 
     def _check_edge_trigger(self, t_sample: float, ch_vals: tuple[float, ...]) -> None:
         if not self._trig_armed:
@@ -408,7 +506,10 @@ class ScopeTab(QWidget):
             if self._trig_post_remaining <= 0:
                 self._trig_armed = False
                 self.lbl_trig_state.setText("TRIG'D ✅")
-                self.lbl_trig_state.setStyleSheet("color: #4ADE80; font-weight: 700;")
+                self.lbl_trig_state.setStyleSheet(
+                    "background-color: rgba(16, 185, 129, 0.18); border: 1px solid #10B981; border-radius: 5px; "
+                    "padding: 2px 7px; color: #34D399; font-size: 11px; font-weight: 700;"
+                )
                 self.btn_pause.setChecked(True)
             return
 
@@ -430,7 +531,10 @@ class ScopeTab(QWidget):
             self.trig_vline.setPos(t_sample)
             self.trig_vline.setVisible(True)
             self.lbl_trig_state.setText("CAPTURING...")
-            self.lbl_trig_state.setStyleSheet("color: #C084FC; font-weight: 700;")
+            self.lbl_trig_state.setStyleSheet(
+                "background-color: rgba(192, 132, 252, 0.18); border: 1px solid #C084FC; border-radius: 5px; "
+                "padding: 2px 7px; color: #D8B4FE; font-size: 11px; font-weight: 700;"
+            )
 
     def _toggle_pause(self, checked: bool) -> None:
         self._paused = checked
@@ -447,14 +551,15 @@ class ScopeTab(QWidget):
             c.setData([], [])
         self.fft_curve.setData([], [])
         self.dq_trail_curve.setData([], [])
+        self.dq_vec_ray.setData([], [])
         self.dq_head_pt.setData([], [])
         self.hall_xy_curve.setData([], [])
+        self.hall_ref_circle.setData([], [])
         self.trig_vline.setVisible(False)
 
     def _on_vofa_batch(self, batch: list[tuple[float, ...]]) -> None:
         if not batch:
             return
-        # 若正在执行扫频 Bode，直接以全速 VOFA+ 流同步记录 (u_cmd, y_speed) 以获高 Nyquist 带宽
         if len(batch[-1]) >= 4:
             self._bode_last_speed = float(batch[-1][3])
             if self._bode_active:
@@ -487,7 +592,6 @@ class ScopeTab(QWidget):
 
     def _on_kpcd_telemetry(self, tel: TelemetrySnapshot) -> None:
         self._bode_last_speed = tel.speed_rad_s
-        # 无论示波器选哪个数据源，都实时更新线性霍尔 Clarke α-β 圆度轨迹
         ha = float(tel.hall_a) - 2048.0
         hb = float(tel.hall_b) - 2048.0
         hc = float(tel.hall_c) - 2048.0
@@ -512,7 +616,7 @@ class ScopeTab(QWidget):
                 span = t_arr[-1] - t_arr[0]
                 if span > 0.05:
                     self._est_fs_hz = (t_arr.size - 1) / span
-                    self.lbl_rate.setText(f"采样率: {self._est_fs_hz:.1f} Hz ({t_arr.size} pts)")
+                    self.lbl_rate.setText(f"采样率 {self._est_fs_hz:.1f} Hz · {t_arr.size} pts")
 
             win_s = float(self.win_combo.currentData() or 5.0)
             t_end = float(t_arr[-1])
@@ -526,7 +630,6 @@ class ScopeTab(QWidget):
                 else:
                     curve.setData([], [])
 
-            # 当处于“dq 矢量圆 & 霍尔相平面”子页时同步刷新矢量轨迹（避免后台浪费 CPU）
             if self.analyzer_tabs.currentIndex() == 1:
                 self._refresh_xy_plots()
 
@@ -539,6 +642,7 @@ class ScopeTab(QWidget):
         iq_arr = np.fromiter(self._ch_bufs[iq_ch], dtype=np.float64)[-400:]
         if id_arr.size > 0:
             self.dq_trail_curve.setData(id_arr, iq_arr)
+            self.dq_vec_ray.setData([0.0, float(id_arr[-1])], [0.0, float(iq_arr[-1])])
             self.dq_head_pt.setData([id_arr[-1]], [iq_arr[-1]])
             i_mag = float(math.hypot(id_arr[-1], iq_arr[-1]))
             i_ang = math.degrees(math.atan2(iq_arr[-1], id_arr[-1]))
@@ -549,13 +653,25 @@ class ScopeTab(QWidget):
         if len(self._hall_alpha_buf) >= 5:
             ha = np.fromiter(self._hall_alpha_buf, dtype=np.float64)
             hb = np.fromiter(self._hall_beta_buf, dtype=np.float64)
-            self.hall_xy_curve.setData(ha, hb)
+            # 按相位角排序连线避免高速采样跨圈折线呈星形，同时保留真实散点
+            ang = np.arctan2(hb, ha)
+            order = np.argsort(ang)
+            ha_s = np.append(ha[order], ha[order[0]])
+            hb_s = np.append(hb[order], hb[order[0]])
+            self.hall_xy_curve.setData(ha_s, hb_s)
+
             radii = np.hypot(ha, hb)
             mean_r = float(np.mean(radii))
+            if mean_r > 10.0:
+                theta = np.linspace(0.0, 2.0 * math.pi, 161)
+                self.hall_ref_circle.setData(mean_r * np.cos(theta), mean_r * np.sin(theta))
+                pad = mean_r * 1.38
+                self.hall_xy_plot.setXRange(-pad, pad, padding=0.0)
+                self.hall_xy_plot.setYRange(-pad, pad, padding=0.0)
             ecc = (float(np.std(radii)) / mean_r * 100.0) if mean_r > 10.0 else 0.0
-            hall_txt = f"霍尔 Clarke 半径≈{mean_r:.0f} cnt, 圆度波动={ecc:.1f}%"
+            hall_txt = f"霍尔 Clarke 半径 ≈ {mean_r:.0f} cnt · 圆度波动 {ecc:.1f}%"
 
-        self.lbl_xy_info.setText(f"电流矢量 |Is|={i_mag:.2f} A (∠{i_ang:+.1f}°) | {hall_txt}")
+        self.lbl_xy_info.setText(f"电流矢量 |Is|={i_mag:.2f} A (∠{i_ang:+.1f}°)  |  {hall_txt}")
 
     def _toggle_cursors(self, enabled: bool) -> None:
         self.cursor_a.setVisible(enabled)
@@ -760,6 +876,10 @@ class ScopeTab(QWidget):
             f_min_hz=self.bode_f0_spin.value(),
             f_max_hz=self.bode_f1_spin.value(),
         )
+        min_mag = float(np.min(res.mag_db)) - 3.0 if res.mag_db.size else -20.0
+        min_ph = float(np.min(res.phase_deg)) - 20.0 if res.phase_deg.size else -220.0
+        self.bode_mag_curve.setFillLevel(min_mag)
+        self.bode_phase_curve.setFillLevel(min_ph)
         self.bode_mag_curve.setData(res.freqs_hz, res.mag_db)
         self.bode_phase_curve.setData(res.freqs_hz, res.phase_deg)
         self.bode_3db_line.setPos(res.dc_gain_db - 3.0)

@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -39,6 +39,7 @@ from wg_foc_studio.plugins import (
 from wg_foc_studio.protocol import PORT_NAMES, pack_kpcd_frame
 from wg_foc_studio.transport import PacketEvent
 from wg_foc_studio.ui.session_controller import StudioSession
+from wg_foc_studio.ui.widgets.motor_gauges import JsonSyntaxHighlighter
 
 
 class InspectorTab(QWidget):
@@ -72,6 +73,7 @@ class InspectorTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setContentsMargins(2, 2, 2, 2)
         splitter = QSplitter(Qt.Orientation.Vertical)
 
         # ---- 上半区：协议抓包分析仪 + 端口 0x09 / DBG_TX 实时文本终端 ----
@@ -80,6 +82,8 @@ class InspectorTab(QWidget):
         # 子页 1: KPCD 实时 Hex 抓包分析仪
         cap_page = QWidget()
         cl = QVBoxLayout(cap_page)
+        cl.setContentsMargins(8, 8, 8, 8)
+        cl.setSpacing(6)
         bar = QHBoxLayout()
         self.chk_capture = QCheckBox("开启实时抓包")
         self.chk_capture.setChecked(True)
@@ -101,16 +105,19 @@ class InspectorTab(QWidget):
 
         self.pkt_table = QTableWidget(0, 6)
         self.pkt_table.setAlternatingRowColors(True)
+        self.pkt_table.verticalHeader().setDefaultSectionSize(25)
         self.pkt_table.setHorizontalHeaderLabels(["时间", "方向", "源→目的 MAC", "端口", "可读解码", "完整原始 Hex"])
         self.pkt_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.pkt_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        for col, w in ((0, 96), (1, 56), (2, 112), (3, 86)):
+            self.pkt_table.setColumnWidth(col, w)
         cl.addWidget(self.pkt_table, 1)
 
         # 手工构造自定义帧注入行
         inj = QHBoxLayout()
         inj.addWidget(QLabel("自定义发包 — 目标端口 (Hex):"))
         self.inj_port = QLineEdit("05")
-        self.inj_port.setMaximumWidth(50)
+        self.inj_port.setMaximumWidth(52)
         inj.addWidget(self.inj_port)
         inj.addWidget(QLabel("载荷 Hex (自动补帧头与 Modbus CRC-16):"))
         self.inj_payload = QLineEdit("00 00 00 04")
@@ -125,6 +132,7 @@ class InspectorTab(QWidget):
         # 子页 2: KPCD 端口 0x09 / PB10 DBG_TX 文本调试终端
         con_page = QWidget()
         con_lay = QVBoxLayout(con_page)
+        con_lay.setContentsMargins(8, 8, 8, 8)
         con_bar = QHBoxLayout()
         self.chk_hide_bb = QCheckBox("隐藏 BB,... 黑匣子原始行（已在黑匣子页签图形化展示）")
         self.chk_hide_bb.setChecked(False)
@@ -138,7 +146,7 @@ class InspectorTab(QWidget):
         self.debug_console = QPlainTextEdit()
         self.debug_console.setReadOnly(True)
         self.debug_console.setMaximumBlockCount(self._max_console_lines)
-        self.debug_console.setStyleSheet("font-family: monospace; color: #A7F3D0;")
+        self.debug_console.setStyleSheet("font-family: monospace; color: #6EE7B7;")
         self.debug_console.setPlaceholderText("实时接收固件 KPCD 端口 0x09 调试打印与 PB10 DBG_TX 文本日志...")
         con_lay.addWidget(self.debug_console, 1)
         top_tabs.addTab(con_page, "端口 0x09 / DBG_TX 实时调试终端")
@@ -148,6 +156,7 @@ class InspectorTab(QWidget):
         # ---- 下半区：可扩展自动化测试宏运行台 ----
         mac_box = QGroupBox("可扩展自动化测试宏与产测脚本台（自动加载 ~/.config/wg_foc_studio/macros/*.json）")
         ml = QVBoxLayout(mac_box)
+        ml.setSpacing(7)
 
         mbar = QHBoxLayout()
         mbar.addWidget(QLabel("选择测试宏:"))
@@ -176,12 +185,15 @@ class InspectorTab(QWidget):
         ml.addLayout(mbar)
 
         mbody = QHBoxLayout()
+        mbody.setSpacing(8)
         self.macro_editor = QPlainTextEdit()
-        self.macro_editor.setStyleSheet("font-family: monospace;")
+        self.macro_editor.setStyleSheet("font-family: monospace; font-size: 12px;")
+        self._json_highlighter = JsonSyntaxHighlighter(self.macro_editor.document())
         mbody.addWidget(self.macro_editor, 5)
 
         self.macro_log = QTextEdit()
         self.macro_log.setReadOnly(True)
+        self.macro_log.setStyleSheet("font-family: monospace; font-size: 12px; color: #CBD5E1;")
         self.macro_log.setPlaceholderText("点击【运行自动化宏】执行闭环阶跃/定位/产测自动断言（急停 Esc 自动中止）...")
         mbody.addWidget(self.macro_log, 5)
         ml.addLayout(mbody, 1)
@@ -189,6 +201,7 @@ class InspectorTab(QWidget):
 
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
+        splitter.setSizes([410, 270])
         root.addWidget(splitter, 1)
 
     def reload_macros(self) -> None:
@@ -253,12 +266,18 @@ class InspectorTab(QWidget):
             evt.summary,
             f.raw.hex(" ").upper(),
         )
-        color = QColor("#38BDF8") if evt.direction == "TX" else QColor("#4ADE80")
+        color = QColor("#00E5FF") if evt.direction == "TX" else QColor("#10F5A0")
+        bold_font = QFont()
+        bold_font.setBold(True)
         for col, txt in enumerate(vals):
             item = QTableWidgetItem(txt)
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             if col == 1:
                 item.setForeground(color)
+                item.setFont(bold_font)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            elif col == 5:
+                item.setForeground(QColor("#93C5FD"))
             self.pkt_table.setItem(row, col, item)
         self.pkt_table.scrollToBottom()
 

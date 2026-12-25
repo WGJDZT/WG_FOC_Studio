@@ -1,4 +1,4 @@
-"""64 帧故障黑匣子（Blackbox）多历史快照管理、三联同步游标回放与 32 位故障解码页签。"""
+"""64 帧故障黑匣子（Blackbox）多历史快照管理、三联同步游标回放与故障后区段红晕高亮页签。"""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -28,6 +30,7 @@ from wg_foc_studio.protocol import (
     parse_blackbox_text,
 )
 from wg_foc_studio.ui.session_controller import StudioSession
+from wg_foc_studio.ui.theme import make_area_brush, style_plot_widget
 
 
 class BlackboxTab(QWidget):
@@ -43,11 +46,18 @@ class BlackboxTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setContentsMargins(2, 2, 2, 2)
+        root.setSpacing(7)
 
-        bar = QHBoxLayout()
+        # ---- 顶部控制条卡片 ----
+        bar_card = QFrame()
+        bar_card.setObjectName("surfaceCard")
+        bar = QHBoxLayout(bar_card)
+        bar.setContentsMargins(10, 6, 10, 6)
+        bar.setSpacing(8)
         bar.addWidget(QLabel("历史快照:"))
         self.history_combo = QComboBox()
-        self.history_combo.setMinimumWidth(220)
+        self.history_combo.setMinimumWidth(230)
         self.history_combo.addItem("(暂无已捕获黑匣子)")
         self.history_combo.currentIndexChanged.connect(self._on_history_selected)
         bar.addWidget(self.history_combo)
@@ -64,12 +74,13 @@ class BlackboxTab(QWidget):
         btn_save = QPushButton("导出 CSV 报告")
         btn_save.clicked.connect(self._on_export)
         bar.addWidget(btn_save)
-        root.addLayout(bar)
+        root.addWidget(bar_card)
 
-        self.lbl_advice = QLabel("提示：点击下方表格任意一行，上方三联同步波形将以青色游标联动定位该帧瞬间。")
+        self.lbl_advice = QLabel("提示：点击下方表格任意一行，上方三联同步波形将以电光青游标联动定位该帧瞬间（红色阴影区为触发后 25% 录波）。")
         self.lbl_advice.setWordWrap(True)
         self.lbl_advice.setStyleSheet(
-            "background-color: #1E293B; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; color: #CBD5E1;"
+            "background-color: #0D1628; border: 1px solid #223454; border-left: 4px solid #F59E0B; "
+            "border-radius: 7px; padding: 6px 10px; color: #E2E8F0; font-weight: 600;"
         )
         root.addWidget(self.lbl_advice)
 
@@ -79,37 +90,60 @@ class BlackboxTab(QWidget):
         plot_wrap = QWidget()
         pl = QVBoxLayout(plot_wrap)
         pl.setContentsMargins(0, 0, 0, 0)
-        pl.setSpacing(4)
+        pl.setSpacing(6)
 
-        self.p_curr = pg.PlotWidget(title="d / q 轴电流 (Id / Iq, A)")
-        self.p_volt = pg.PlotWidget(title="d / q 轴电压 (Ud / Uq, V)")
-        self.p_bus = pg.PlotWidget(title="母线电压 Vbus (V) & 机械转速 (rad/s)")
+        self.p_curr = pg.PlotWidget()
+        self.p_volt = pg.PlotWidget()
+        self.p_bus = pg.PlotWidget()
+        style_plot_widget(self.p_curr, title="d / q 轴电流 (Id / Iq, A)")
+        style_plot_widget(self.p_volt, title="d / q 轴电压 (Ud / Uq, V)")
+        style_plot_widget(self.p_bus, title="母线电压 Vbus (V) & 机械转速 (rad/s)")
         self.p_volt.setXLink(self.p_curr)
         self.p_bus.setXLink(self.p_curr)
 
         for p in (self.p_curr, self.p_volt, self.p_bus):
-            p.showGrid(x=True, y=True, alpha=0.25)
-            p.addLegend(offset=(8, 8))
+            leg = p.addLegend(offset=(10, 6), colCount=2)
+            leg.setBrush(pg.mkBrush(10, 17, 32, 185))
+            leg.setPen(pg.mkPen("#1F3252"))
 
-        self.c_id = self.p_curr.plot([], [], pen=pg.mkPen("#38BDF8", width=2), name="Id (A)")
-        self.c_iq = self.p_curr.plot([], [], pen=pg.mkPen("#22C55E", width=2), name="Iq (A)")
-        self.c_ud = self.p_volt.plot([], [], pen=pg.mkPen("#F59E0B", width=2), name="Ud (V)")
-        self.c_uq = self.p_volt.plot([], [], pen=pg.mkPen("#F43F5E", width=2), name="Uq (V)")
-        self.c_vbus = self.p_bus.plot([], [], pen=pg.mkPen("#A855F7", width=2), name="Vbus (V)")
-        self.c_spd = self.p_bus.plot([], [], pen=pg.mkPen("#14B8A6", width=2), name="Speed (rad/s)")
+        self.c_iq_fill = self.p_curr.plot([], [], pen=None, fillLevel=0.0, brush=make_area_brush("#10F5A0", 30))
+        self.c_id = self.p_curr.plot([], [], pen=pg.mkPen("#00E5FF", width=2.0), name="Id (A)")
+        self.c_iq = self.p_curr.plot([], [], pen=pg.mkPen("#10F5A0", width=2.0), name="Iq (A)")
+        self.c_uq_fill = self.p_volt.plot([], [], pen=None, fillLevel=0.0, brush=make_area_brush("#FF4D8D", 28))
+        self.c_ud = self.p_volt.plot([], [], pen=pg.mkPen("#FFB020", width=2.0), name="Ud (V)")
+        self.c_uq = self.p_volt.plot([], [], pen=pg.mkPen("#FF4D8D", width=2.0), name="Uq (V)")
+        self.c_vbus = self.p_bus.plot([], [], pen=pg.mkPen("#A78BFA", width=2.0), name="Vbus (V)")
+        self.c_spd = self.p_bus.plot([], [], pen=pg.mkPen("#2DD4BF", width=2.0), name="Speed (rad/s)")
 
         self._trig_lines: list[pg.InfiniteLine] = []
         self._inspect_lines: list[pg.InfiniteLine] = []
+        self._post_regions: list[pg.LinearRegionItem] = []
         for p in (self.p_curr, self.p_volt, self.p_bus):
+            region = pg.LinearRegionItem(
+                values=[0, 0],
+                movable=False,
+                brush=pg.mkBrush(239, 68, 68, 28),
+                pen=pg.mkPen(None),
+            )
+            region.setVisible(False)
+            p.addItem(region)
+            self._post_regions.append(region)
+
             trig_line = pg.InfiniteLine(
-                pos=0, angle=90, movable=False, pen=pg.mkPen("#EF4444", width=2, style=Qt.PenStyle.DashLine)
+                pos=0,
+                angle=90,
+                movable=False,
+                pen=pg.mkPen("#EF4444", width=2.0, style=Qt.PenStyle.DashLine),
             )
             trig_line.setVisible(False)
             p.addItem(trig_line)
             self._trig_lines.append(trig_line)
 
             inspect_line = pg.InfiniteLine(
-                pos=0, angle=90, movable=False, pen=pg.mkPen("#38BDF8", width=1.8, style=Qt.PenStyle.DotLine)
+                pos=0,
+                angle=90,
+                movable=False,
+                pen=pg.mkPen("#00E5FF", width=1.8, style=Qt.PenStyle.DotLine),
             )
             inspect_line.setVisible(False)
             p.addItem(inspect_line)
@@ -122,14 +156,18 @@ class BlackboxTab(QWidget):
         self.table = QTableWidget(0, 10)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.verticalHeader().setDefaultSectionSize(24)
         self.table.setHorizontalHeaderLabels(
             ["帧号", "Id (A)", "Iq (A)", "Ud (V)", "Uq (V)", "Vbus (V)", "电角 (rad)", "转速 (rad/s)", "故障掩码", "中文故障解析"]
         )
         self.table.horizontalHeader().setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        for col, w in ((0, 54), (1, 70), (2, 70), (3, 70), (4, 70), (5, 76), (6, 78), (7, 86), (8, 98)):
+            self.table.setColumnWidth(col, w)
         self.table.currentCellChanged.connect(self._on_row_selected)
         splitter.addWidget(self.table)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(0, 5)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([450, 210])
         root.addWidget(splitter, 1)
 
     @property
@@ -163,20 +201,28 @@ class BlackboxTab(QWidget):
         if not frames:
             return
         xs = [f.idx for f in frames]
+        iqs = [f.iq_a for f in frames]
+        uqs = [f.uq_v for f in frames]
+        self.c_iq_fill.setData(xs, iqs)
         self.c_id.setData(xs, [f.id_a for f in frames])
-        self.c_iq.setData(xs, [f.iq_a for f in frames])
+        self.c_iq.setData(xs, iqs)
+        self.c_uq_fill.setData(xs, uqs)
         self.c_ud.setData(xs, [f.ud_v for f in frames])
-        self.c_uq.setData(xs, [f.uq_v for f in frames])
+        self.c_uq.setData(xs, uqs)
         self.c_vbus.setData(xs, [f.vbus_v for f in frames])
         self.c_spd.setData(xs, [f.mech_speed_rad_s for f in frames])
 
         trig = capture.trigger_index
-        for line in self._trig_lines:
+        for line, reg in zip(self._trig_lines, self._post_regions, strict=False):
             if trig is not None:
-                line.setPos(frames[trig].idx)
+                t_idx = frames[trig].idx
+                line.setPos(t_idx)
                 line.setVisible(True)
+                reg.setRegion([t_idx, frames[-1].idx])
+                reg.setVisible(True)
             else:
                 line.setVisible(False)
+                reg.setVisible(False)
         for line in self._inspect_lines:
             line.setVisible(False)
 
@@ -212,7 +258,8 @@ class BlackboxTab(QWidget):
                 item = QTableWidgetItem(text)
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 if f.fault_flags != 0:
-                    item.setForeground(Qt.GlobalColor.red if c >= 8 else Qt.GlobalColor.yellow)
+                    item.setBackground(QColor(127, 29, 29, 85))
+                    item.setForeground(QColor("#FCA5A5") if c >= 8 else QColor("#FDE68A"))
                 self.table.setItem(r, c, item)
         self.table.blockSignals(False)
 

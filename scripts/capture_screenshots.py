@@ -49,29 +49,24 @@ def capture_all(out_dir: Path = IMG_DIR) -> list[Path]:
         win.show()
         _pump(app, 0.55)
 
-        # 1. 总控仪表盘：速度闭环 16 rad/s 运行 + DRV8323RS 预驱位级解码展示 + 实时链路 RTT 状态栏
+        # 1. 总控仪表盘：先阶跃变速积攒 Sparkline 实时走势与矢量罗盘动态，再展示 DRV8323RS 位级芯片灯阵
         win.dashboard_tab.mode_combo.setCurrentIndex(3)
         win.dashboard_tab._apply_mode()
-        win.dashboard_tab.target_spin.setValue(16.0)
+        win.dashboard_tab.target_spin.setValue(8.0)
+        win.dashboard_tab._send_target()
+        _pump(app, 0.35)
+        win.dashboard_tab.target_spin.setValue(18.0)
         win.dashboard_tab._send_target()
         win.dashboard_tab.decode_drv8323_inputs()
-        _pump(app, 0.65)
+        _pump(app, 0.55)
         win.tabs.setCurrentIndex(0)
         _pump(app, 0.08)
         p1 = out_dir / "01_dashboard.png"
         win.grab().save(str(p1), "PNG", 9)
         saved.append(p1)
 
-        # 2. 示波器：dq 电流矢量圆 & 线性霍尔 Clarke α-β 李萨如圆
+        # 2. 示波器：在速度闭环稳态下执行一键闭环 Chirp 扫频实测 Bode（高相干度与精准 -3 dB 带宽）
         win.tabs.setCurrentIndex(1)
-        win.scope_tab.analyzer_tabs.setCurrentIndex(1)
-        win.scope_tab._refresh_xy_plots()
-        _pump(app, 0.15)
-        p3 = out_dir / "03_scope_dq_hall.png"
-        win.grab().save(str(p3), "PNG", 9)
-        saved.append(p3)
-
-        # 3. 示波器：一键闭环 Chirp 扫频实测 Bode（幅频 + 相频 + -3 dB 带宽 + 相干度）
         win.scope_tab.start_closed_loop_bode_sweep(duration_s=1.8)
         deadline = time.monotonic() + 3.2
         while time.monotonic() < deadline and win.scope_tab._bode_active:
@@ -81,7 +76,24 @@ def capture_all(out_dir: Path = IMG_DIR) -> list[Path]:
         win.grab().save(str(p2), "PNG", 9)
         saved.append(p2)
 
-        # 4. 多路径调参台：HYBRID_LQR 路径 + 双精度 SDA DARE 最优增益求解结果
+        # 3. 示波器：给一个短暂温和的转矩电流脉冲，让 dq 空间矢量圆呈现清晰绿色矢量射线与轨迹，且主波不飙飞
+        win.scope_tab.analyzer_tabs.setCurrentIndex(1)
+        win.dashboard_tab.mode_combo.setCurrentIndex(2)
+        win.dashboard_tab._apply_mode()
+        win.dashboard_tab.target_spin.setValue(2.6)
+        win.dashboard_tab._send_target()
+        _pump(app, 0.12)
+        win.scope_tab._refresh_xy_plots()
+        _pump(app, 0.06)
+        p3 = out_dir / "03_scope_dq_hall.png"
+        win.grab().save(str(p3), "PNG", 9)
+        saved.append(p3)
+        win.dashboard_tab.mode_combo.setCurrentIndex(3)
+        win.dashboard_tab._apply_mode()
+        win.dashboard_tab.target_spin.setValue(18.0)
+        win.dashboard_tab._send_target()
+
+        # 4. 多路径调参台：HYBRID_LQR 路径 + 双精度 SDA DARE 最优增益求解与理论闭环阶跃预览
         win.tabs.setCurrentIndex(2)
         win.tuning_tab._calc_lqr()
         win.tuning_tab._update_notch_plot()
@@ -90,9 +102,10 @@ def capture_all(out_dir: Path = IMG_DIR) -> list[Path]:
         win.grab().save(str(p4), "PNG", 9)
         saved.append(p4)
 
-        # 5. 六步自校准 & 补偿：全 6 步完成徽章 + 256 点齿槽曲线 + 线性霍尔三通道进度条
+        # 5. 六步自校准 & 补偿：全 6 步完成徽章 + 256 点齿槽曲线 + 线性霍尔三色进度条与极值回读
         win.tabs.setCurrentIndex(3)
         win.calib_tab.run_all_steps()
+        win.calib_tab._set_hall_cali(0)
         _pump(app, 0.15)
         p5 = out_dir / "05_calib_anticog.png"
         win.grab().save(str(p5), "PNG", 9)

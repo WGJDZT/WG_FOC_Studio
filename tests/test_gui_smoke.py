@@ -181,7 +181,7 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
         assert saved_rep is not None and report_file.is_file()
         assert "<svg" in report_file.read_text(encoding="utf-8")
 
-        # 15. 切换至【虚拟 3 轴 RS-485】模式并验证自动发现 3 节点 (0x01/0x02/0x03) 与节点快切
+        # 15. 切换至【虚拟 3 轴 RS-485】模式并验证自动发现 3 节点 (0x01/0x02/0x03)、节点快切与昼夜主题切换
         win._toggle_connect()  # 断开单轴
         win.conn_mode_combo.setCurrentIndex(1)  # 虚拟 3 轴 RS-485
         win._toggle_connect()
@@ -190,6 +190,10 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
         win._select_bus_node(0x02)
         assert win.mac_spin.value() == 0x02
         assert "0x02" in win.lbl_conn_badge.text()
+        win.toggle_theme()
+        _pump_events(app, 0.02)
+        win.toggle_theme()
+        _pump_events(app, 0.02)
     finally:
         win.close()
         _pump_events(app, 0.05)

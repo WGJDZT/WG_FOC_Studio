@@ -1,4 +1,4 @@
-"""六步自校准向导（含完成状态追踪与一键全流程）、256 点齿槽转矩曲线/C数组导出与线性霍尔标定页签。"""
+"""六步自校准向导（含卡片化步骤追踪）、256 点齿槽转矩曲线/C数组导出与线性霍尔三色量程标定页签。"""
 
 from __future__ import annotations
 
@@ -6,10 +6,12 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from wg_foc_studio.protocol import TelemetrySnapshot, crc16_modbus
 from wg_foc_studio.ui.session_controller import StudioSession
+from wg_foc_studio.ui.theme import make_area_brush, style_plot_widget
 
 
 def format_anticog_c_array(lut: list[int] | np.ndarray, symbol: str = "g_wg_anticog_lut") -> str:
@@ -53,22 +56,27 @@ class CalibTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
-        root.setSpacing(12)
+        root.setContentsMargins(2, 2, 2, 2)
+        root.setSpacing(10)
 
         # ---- 左栏：六步上电自校准安全向导 ----
         left = QVBoxLayout()
+        left.setSpacing(8)
         warn = QLabel(
-            "安全提示：首次上电校准请先将稳压电源限流设为 24V / 0.5A，并确保电机轴处于空载自由状态！"
+            "⚠ 安全提示：首次上电校准请先将稳压电源限流设为 24V / 0.5A，并确保电机轴处于空载自由状态！"
         )
         warn.setWordWrap(True)
-        warn.setMaximumHeight(46)
+        warn.setMaximumHeight(44)
         warn.setStyleSheet(
-            "background-color: #78350F; color: #FDE68A; padding: 8px 10px; border-radius: 6px; font-weight: 600;"
+            "background-color: rgba(245, 158, 11, 0.14); color: #FDE68A; "
+            "border: 1px solid rgba(245, 158, 11, 0.45); border-left: 4px solid #F59E0B; "
+            "padding: 7px 11px; border-radius: 7px; font-weight: 700;"
         )
         left.addWidget(warn)
 
         wiz = QGroupBox("WG_FOC 标准六步自校准与落盘流程")
         wl = QVBoxLayout(wiz)
+        wl.setSpacing(6)
 
         steps = (
             ("步骤 1：零电流 CSA 短接零偏校准", "保持电机静止悬空，读取并确认三相零偏稳定", self._step_offset),
@@ -79,32 +87,53 @@ class CalibTab(QWidget):
             ("步骤 6：保存全部参数与查找表至 A/B 乒乓 Flash (v4)", "一并持久化电机参数、增益、256 点齿槽表与 64 点 INL 表", self._step_save),
         )
         self._step_badges.clear()
-        for title, tip, slot in steps:
-            row = QHBoxLayout()
+        for idx, (title, tip, slot) in enumerate(steps, start=1):
+            step_card = QFrame()
+            step_card.setStyleSheet(
+                "QFrame { background-color: #09101E; border: 1px solid #1C2B45; border-radius: 8px; }"
+            )
+            row = QHBoxLayout(step_card)
+            row.setContentsMargins(8, 6, 8, 6)
+            row.setSpacing(8)
+
+            num = QLabel(str(idx))
+            num.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            num.setFixedSize(22, 22)
+            num.setStyleSheet(
+                "background-color: rgba(14, 165, 233, 0.16); color: #38BDF8; "
+                "border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 11px; font-size: 11px; font-weight: 800;"
+            )
+            row.addWidget(num)
+
             badge = QLabel("待执行")
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
             badge.setFixedWidth(54)
             badge.setStyleSheet(
-                "background-color: #1E293B; color: #94A3B8; border: 1px solid #334155; "
-                "border-radius: 4px; padding: 2px 4px; font-size: 11px; font-weight: 700;"
+                "background-color: #131E33; color: #94A3B8; border: 1px solid #263959; "
+                "border-radius: 5px; padding: 2px 4px; font-size: 10.5px; font-weight: 700;"
             )
             self._step_badges.append(badge)
             row.addWidget(badge)
 
             col = QVBoxLayout()
+            col.setSpacing(1)
             lt = QLabel(title)
-            lt.setStyleSheet("font-weight: 700; color: #F8FAFC;")
+            lt.setStyleSheet("font-weight: 700; color: #F1F5F9; border: none; background: transparent;")
             ls = QLabel(tip)
-            ls.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            ls.setStyleSheet("color: #7E95B5; font-size: 11px; border: none; background: transparent;")
             col.addWidget(lt)
             col.addWidget(ls)
             row.addLayout(col, 1)
+
             btn = QPushButton("执行")
             btn.setObjectName("primaryBtn")
+            btn.setFixedWidth(60)
             btn.clicked.connect(slot)
             row.addWidget(btn)
-            wl.addLayout(row)
+            wl.addWidget(step_card)
 
         wiz_foot = QHBoxLayout()
+        wiz_foot.setSpacing(8)
         btn_all = QPushButton("▶ 一键顺序执行全部六步引导")
         btn_all.setObjectName("successBtn")
         btn_all.clicked.connect(self.run_all_steps)
@@ -124,9 +153,11 @@ class CalibTab(QWidget):
 
         # ---- 右栏：256 点齿槽转矩曲线 + 线性霍尔三通道量程标定 ----
         right = QVBoxLayout()
+        right.setSpacing(10)
 
         g_cog = QGroupBox("256 点齿槽转矩补偿 (Anti-Cogging, KPCD 0x00E0..0x00E6)")
         lc = QVBoxLayout(g_cog)
+        lc.setSpacing(7)
         cog_bar = QHBoxLayout()
         self.chk_anticog = QCheckBox("启用补偿")
         self.chk_anticog.toggled.connect(self._toggle_anticog)
@@ -137,7 +168,7 @@ class CalibTab(QWidget):
         self.sp_cog_iq.setRange(0.0, 10.0)
         self.sp_cog_iq.setDecimals(3)
         self.sp_cog_iq.setValue(0.22)
-        self.sp_cog_iq.setMaximumWidth(78)
+        self.sp_cog_iq.setMaximumWidth(82)
         cog_bar.addWidget(self.sp_cog_iq)
 
         btn_cog_sync = QPushButton("同步状态")
@@ -150,42 +181,76 @@ class CalibTab(QWidget):
 
         cog_bar.addStretch(1)
         self.lbl_cog_crc = QLabel("CRC16: --")
-        self.lbl_cog_crc.setStyleSheet("color: #38BDF8; font-weight: 600;")
+        self.lbl_cog_crc.setStyleSheet(
+            "background-color: rgba(0, 229, 255, 0.10); border: 1px solid rgba(0, 229, 255, 0.30); "
+            "border-radius: 6px; padding: 2px 8px; color: #38BDF8; font-size: 11px; font-weight: 700;"
+        )
         cog_bar.addWidget(self.lbl_cog_crc)
         lc.addLayout(cog_bar)
 
-        self.cog_plot = pg.PlotWidget(title="单圈 256 点齿槽前馈补偿曲线 (0° ~ 360° 机械角)")
-        self.cog_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.cog_plot = pg.PlotWidget()
+        style_plot_widget(self.cog_plot, title="单圈 256 点齿槽前馈补偿曲线 (0° ~ 360° 机械角)")
         self.cog_plot.setLabel("bottom", "机械角度", units="deg")
         self.cog_plot.setLabel("left", "归一化前馈 [-127..+127]")
-        self.cog_curve = self.cog_plot.plot([], [], pen=pg.mkPen("#F59E0B", width=2))
+        self.cog_plot.addItem(
+            pg.InfiniteLine(pos=0.0, angle=0, movable=False, pen=pg.mkPen("#334D73", width=1.2, style=Qt.PenStyle.DashLine))
+        )
+        self.cog_curve = self.cog_plot.plot(
+            [],
+            [],
+            pen=pg.mkPen("#FFB020", width=2.2),
+            fillLevel=0.0,
+            brush=make_area_brush("#FFB020", 42),
+        )
         lc.addWidget(self.cog_plot, 1)
         right.addWidget(g_cog, 3)
 
         g_hall = QGroupBox("线性霍尔三通道实时 ADC 与量程标定 (KPCD 0x00B0..0x00BD)")
         lh = QVBoxLayout(g_hall)
+        lh.setSpacing(8)
         self.hall_bars: list[QProgressBar] = []
-        for ch_name in ("Hall A (0x0482)", "Hall B (0x0484)", "Hall C (0x0486)"):
+        hall_specs = (
+            ("Hall A (0x0482)", "#0284C7", "#00E5FF"),
+            ("Hall B (0x0484)", "#059669", "#10F5A0"),
+            ("Hall C (0x0486)", "#7C3AED", "#C084FC"),
+        )
+        for ch_name, c0, c1 in hall_specs:
             r = QHBoxLayout()
-            r.addWidget(QLabel(ch_name))
+            lbl = QLabel(ch_name)
+            lbl.setFixedWidth(108)
+            lbl.setStyleSheet(f"color: {c1}; font-weight: 700; font-size: 11.5px;")
+            r.addWidget(lbl)
             pb = QProgressBar()
             pb.setRange(0, 4095)
             pb.setFormat("%v / 4095")
+            pb.setStyleSheet(
+                f"QProgressBar {{ background-color: #080E1B; border: 1px solid #1E2E4A; border-radius: 6px; "
+                f"text-align: center; color: #F8FAFC; font-weight: 700; height: 20px; }}"
+                f"QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {c0}, stop:1 {c1}); "
+                f"border-radius: 5px; }}"
+            )
             r.addWidget(pb, 1)
             lh.addLayout(r)
             self.hall_bars.append(pb)
 
         hbtn_row = QHBoxLayout()
+        hbtn_row.setSpacing(6)
         btn_h_start = QPushButton("开始量程标定 (hall_cali=1)")
         btn_h_start.clicked.connect(lambda: self._set_hall_cali(1))
         btn_h_stop = QPushButton("结束并锁定极值 (hall_cali=0)")
         btn_h_stop.setObjectName("successBtn")
         btn_h_stop.clicked.connect(lambda: self._set_hall_cali(0))
-        self.lbl_hall_range = QLabel("标定极值: 未读取")
         hbtn_row.addWidget(btn_h_start)
         hbtn_row.addWidget(btn_h_stop)
-        hbtn_row.addWidget(self.lbl_hall_range, 1)
+        hbtn_row.addStretch(1)
         lh.addLayout(hbtn_row)
+
+        self.lbl_hall_range = QLabel("标定极值：尚未读取（点击【结束并锁定极值】自动回读三相 Min/Max）")
+        self.lbl_hall_range.setStyleSheet(
+            "background-color: #080E1B; border: 1px solid #1C2B45; border-radius: 6px; "
+            "padding: 5px 10px; color: #93C5FD; font-size: 11.5px; font-weight: 600;"
+        )
+        lh.addWidget(self.lbl_hall_range)
         right.addWidget(g_hall, 2)
 
         root.addLayout(right, 5)
@@ -197,22 +262,22 @@ class CalibTab(QWidget):
             if ok:
                 b.setText("已完成")
                 b.setStyleSheet(
-                    "background-color: #14532D; color: #86EFAC; border: 1px solid #22C55E; "
-                    "border-radius: 4px; padding: 2px 4px; font-size: 11px; font-weight: 700;"
+                    "background-color: rgba(16, 185, 129, 0.20); color: #6EE7B7; border: 1px solid #10B981; "
+                    "border-radius: 5px; padding: 2px 4px; font-size: 10.5px; font-weight: 700;"
                 )
             else:
                 b.setText("失败")
                 b.setStyleSheet(
-                    "background-color: #7F1D1D; color: #FECACA; border: 1px solid #EF4444; "
-                    "border-radius: 4px; padding: 2px 4px; font-size: 11px; font-weight: 700;"
+                    "background-color: rgba(239, 68, 68, 0.22); color: #FCA5A5; border: 1px solid #EF4444; "
+                    "border-radius: 5px; padding: 2px 4px; font-size: 10.5px; font-weight: 700;"
                 )
 
     def _reset_badges(self) -> None:
         for b in self._step_badges:
             b.setText("待执行")
             b.setStyleSheet(
-                "background-color: #1E293B; color: #94A3B8; border: 1px solid #334155; "
-                "border-radius: 4px; padding: 2px 4px; font-size: 11px; font-weight: 700;"
+                "background-color: #131E33; color: #94A3B8; border: 1px solid #263959; "
+                "border-radius: 5px; padding: 2px 4px; font-size: 10.5px; font-weight: 700;"
             )
 
     def run_all_steps(self) -> None:
@@ -351,7 +416,7 @@ class CalibTab(QWidget):
                 a0, a1 = int(c.read_register("hall_a_min")), int(c.read_register("hall_a_max"))
                 b0, b1 = int(c.read_register("hall_b_min")), int(c.read_register("hall_b_max"))
                 c0, c1 = int(c.read_register("hall_c_min")), int(c.read_register("hall_c_max"))
-                self.lbl_hall_range.setText(f"A[{a0},{a1}] B[{b0},{b1}] C[{c0},{c1}]")
+                self.lbl_hall_range.setText(f"✅ 标定极值：Hall A [{a0} .. {a1}]  |  Hall B [{b0} .. {b1}]  |  Hall C [{c0} .. {c1}]")
                 self._log(f"✅ 线性霍尔量程标定完成：{self.lbl_hall_range.text()}")
             else:
                 self._log("▶ 已开启线性霍尔极值采集，请手动匀速转动电机轴至少 1 整圈，再点击【结束并锁定极值】。")

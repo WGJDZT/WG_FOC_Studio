@@ -1,4 +1,4 @@
-"""总控仪表盘页签：实时 KPI 大卡片、7 模式切换、快捷阶跃给定与中文故障诊断。"""
+"""总控仪表盘页签：Sparkline 实时 KPI 卡片、FOC 转子矢量罗盘、7 模式控制与 DRV8323RS 位级芯片灯阵。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
-    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -37,29 +36,15 @@ from wg_foc_studio.protocol import (
     decode_kpcd_status_flags,
 )
 from wg_foc_studio.ui.session_controller import StudioSession
-
-
-def _make_kpi_card(title: str, init_val: str = "--", accent: str = "#38BDF8") -> tuple[QFrame, QLabel, QLabel]:
-    card = QFrame()
-    card.setObjectName("kpiCard")
-    lay = QVBoxLayout(card)
-    lay.setContentsMargins(12, 8, 12, 8)
-    lay.setSpacing(2)
-    lbl_t = QLabel(title)
-    lbl_t.setObjectName("kpiTitle")
-    lbl_v = QLabel(init_val)
-    lbl_v.setObjectName("kpiValue")
-    lbl_v.setStyleSheet(f"color: {accent}; font-size: 20px; font-weight: 700;")
-    lbl_sub = QLabel("")
-    lbl_sub.setStyleSheet("color: #94A3B8; font-size: 11px;")
-    lay.addWidget(lbl_t)
-    lay.addWidget(lbl_v)
-    lay.addWidget(lbl_sub)
-    return card, lbl_v, lbl_sub
+from wg_foc_studio.ui.widgets.motor_gauges import (
+    Drv8323BitMatrix,
+    FocVectorCompass,
+    SparkKpiCard,
+)
 
 
 class DashboardTab(QWidget):
-    """面向现场操作与研发激励验证的主控仪表盘（含实时扫频激励与 DRV8323RS 位级诊断）。"""
+    """面向现场操作与研发激励验证的主控仪表盘（含实时矢量罗盘、扫频激励与 DRV8323RS 芯片灯阵）。"""
 
     exportReportRequested = Signal()
 
@@ -80,49 +65,71 @@ class DashboardTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setContentsMargins(2, 2, 2, 2)
         root.setSpacing(10)
 
-        # ---- 1. 顶部 6 个实时 KPI 卡片 ----
+        # ---- 1. 顶部 6 张带实时 Sparkline 趋势微图的工业 KPI 卡片 ----
         kpi_grid = QGridLayout()
-        kpi_grid.setSpacing(10)
-        c1, self.v_vbus, self.s_vbus = _make_kpi_card("母线电压 (Vbus)", "-- V", "#38BDF8")
-        c2, self.v_curr, self.s_curr = _make_kpi_card("q / d 轴电流 (Iq / Id)", "-- A", "#22C55E")
-        c3, self.v_spd, self.s_spd = _make_kpi_card("实时转速 (Speed)", "-- RPM", "#F59E0B")
-        c4, self.v_pos, self.s_pos = _make_kpi_card("多圈机械位置 (Pos)", "-- rev", "#A855F7")
-        c5, self.v_temp, self.s_temp = _make_kpi_card("电机温度 (NTC)", "-- °C", "#FB923C")
-        c6, self.v_state, self.s_state = _make_kpi_card("运行状态 (State)", "未连接", "#E2E8F0")
-        for idx, card in enumerate((c1, c2, c3, c4, c5, c6)):
+        kpi_grid.setSpacing(9)
+        self.card_vbus = SparkKpiCard("母线电压 (Vbus)", "-- V", "#00E5FF")
+        self.card_curr = SparkKpiCard("q / d 轴电流 (Iq / Id)", "-- A", "#10F5A0")
+        self.card_spd = SparkKpiCard("实时转速 (Speed)", "-- RPM", "#FFB020")
+        self.card_pos = SparkKpiCard("多圈机械位置 (Pos)", "-- rev", "#A78BFA")
+        self.card_temp = SparkKpiCard("电机温度 (NTC)", "-- °C", "#FB923C")
+        self.card_state = SparkKpiCard("运行状态 (State)", "未连接", "#E2E8F0", show_sparkline=False)
+
+        self.v_vbus, self.s_vbus = self.card_vbus.lbl_value, self.card_vbus.lbl_sub
+        self.v_curr, self.s_curr = self.card_curr.lbl_value, self.card_curr.lbl_sub
+        self.v_spd, self.s_spd = self.card_spd.lbl_value, self.card_spd.lbl_sub
+        self.v_pos, self.s_pos = self.card_pos.lbl_value, self.card_pos.lbl_sub
+        self.v_temp, self.s_temp = self.card_temp.lbl_value, self.card_temp.lbl_sub
+        self.v_state, self.s_state = self.card_state.lbl_value, self.card_state.lbl_sub
+
+        for idx, card in enumerate(
+            (self.card_vbus, self.card_curr, self.card_spd, self.card_pos, self.card_temp, self.card_state)
+        ):
             kpi_grid.addWidget(card, 0, idx)
         root.addLayout(kpi_grid)
 
-        # ---- 2. 主体两栏：左侧运动指令控制 + 右侧故障安全诊断 ----
+        # ---- 2. 主体两栏：左侧 FOC 矢量罗盘 + 运动激励控制台 | 右侧安全诊断 + DRV8323RS 芯片灯阵 ----
         body = QHBoxLayout()
-        body.setSpacing(12)
+        body.setSpacing(10)
 
-        # 左栏：模式切换与运动给定
+        # === 左侧主控区 ===
+        left_col = QVBoxLayout()
+        left_col.setSpacing(10)
+
+        # 左上横排：FOC 实时转子矢量罗盘 + 运动模式与目标指令
+        top_left = QHBoxLayout()
+        top_left.setSpacing(10)
+
+        self.rotor_compass = FocVectorCompass()
+        self.rotor_compass.setFixedWidth(268)
+        top_left.addWidget(self.rotor_compass)
+
         ctrl_box = QGroupBox("运动模式切换与目标指令下发")
         ctrl_lay = QVBoxLayout(ctrl_box)
-        ctrl_lay.setSpacing(10)
+        ctrl_lay.setSpacing(9)
 
         mode_row = QHBoxLayout()
-        mode_row.addWidget(QLabel("目标控制模式:"))
+        mode_row.addWidget(QLabel("控制模式:"))
         self.mode_combo = QComboBox()
         for code, label in KPCD_STATE_LABELS.items():
             self.mode_combo.addItem(label, code)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_ui_changed)
         mode_row.addWidget(self.mode_combo, 1)
 
-        self.btn_apply_mode = QPushButton("使能 / 切换模式")
+        self.btn_apply_mode = QPushButton("使能 / 切换")
         self.btn_apply_mode.setObjectName("primaryBtn")
         self.btn_apply_mode.clicked.connect(self._apply_mode)
         mode_row.addWidget(self.btn_apply_mode)
 
-        self.btn_idle = QPushButton("悬空失能 (IDLE)")
+        self.btn_idle = QPushButton("悬空 (IDLE)")
         self.btn_idle.clicked.connect(self._set_idle)
         mode_row.addWidget(self.btn_idle)
         ctrl_lay.addLayout(mode_row)
 
-        # 目标值输入 + 滑块
+        # 目标值输入 + 下发按钮
         tgt_row = QHBoxLayout()
         self.lbl_target = QLabel("目标转速 (rad/s):")
         tgt_row.addWidget(self.lbl_target)
@@ -131,10 +138,11 @@ class DashboardTab(QWidget):
         self.target_spin.setDecimals(3)
         self.target_spin.setSingleStep(1.0)
         self.target_spin.valueChanged.connect(self._sync_slider_from_spin)
-        tgt_row.addWidget(self.target_spin)
+        tgt_row.addWidget(self.target_spin, 1)
 
         self.btn_send_target = QPushButton("下发目标")
         self.btn_send_target.setObjectName("successBtn")
+        self.btn_send_target.setMinimumWidth(96)
         self.btn_send_target.clicked.connect(self._send_target)
         tgt_row.addWidget(self.btn_send_target)
         ctrl_lay.addLayout(tgt_row)
@@ -146,56 +154,64 @@ class DashboardTab(QWidget):
         self.target_slider.sliderReleased.connect(self._send_target)
         ctrl_lay.addWidget(self.target_slider)
 
-        # 快捷阶跃按钮行（面向调参测试）
+        # 快捷阶跃胶囊按钮行
         quick_row = QHBoxLayout()
+        quick_row.setSpacing(5)
         quick_row.addWidget(QLabel("快捷阶跃:"))
         for label, val in (
-            ("清零 (0)", 0.0),
+            ("清零", 0.0),
             ("+5", 5.0),
             ("-5", -5.0),
             ("+15", 15.0),
             ("-15", -15.0),
-            ("+0.25 圈", 0.25),
-            ("+1.0 圈", 1.0),
+            ("+0.25圈", 0.25),
+            ("+1圈", 1.0),
         ):
             btn = QPushButton(label)
+            btn.setObjectName("pillBtn")
             btn.clicked.connect(lambda _=False, v=val: self._quick_step(v))
             quick_row.addWidget(btn)
         ctrl_lay.addLayout(quick_row)
 
-        # 阻抗模式前馈与常用系统动作
+        # 阻抗前馈 + 常用工程动作
         aux_row = QHBoxLayout()
-        aux_row.addWidget(QLabel("阻抗前馈 Iq_ff (A):"))
+        aux_row.setSpacing(6)
+        aux_row.addWidget(QLabel("前馈 Iq_ff:"))
         self.iq_ff_spin = QDoubleSpinBox()
         self.iq_ff_spin.setRange(-20.0, 20.0)
         self.iq_ff_spin.setDecimals(3)
         self.iq_ff_spin.setSingleStep(0.1)
+        self.iq_ff_spin.setMaximumWidth(84)
         aux_row.addWidget(self.iq_ff_spin)
 
-        self.btn_set_zero = QPushButton("设为零点 (0x80)")
+        self.btn_set_zero = QPushButton("设为零点")
         self.btn_set_zero.clicked.connect(self._on_set_zero)
         aux_row.addWidget(self.btn_set_zero)
 
-        self.btn_save_flash = QPushButton("保存至 Flash")
+        self.btn_save_flash = QPushButton("保存 Flash")
         self.btn_save_flash.setObjectName("warnBtn")
         self.btn_save_flash.clicked.connect(self._on_save_flash)
         aux_row.addWidget(self.btn_save_flash)
 
-        self.btn_export_report = QPushButton("导出验收报告 HTML")
+        self.btn_export_report = QPushButton("导出验收 HTML")
         self.btn_export_report.setObjectName("primaryBtn")
         self.btn_export_report.clicked.connect(lambda _=False: self.exportReportRequested.emit())
         aux_row.addWidget(self.btn_export_report)
         ctrl_lay.addLayout(aux_row)
 
-        # ---- 实时闭环激励与扫频信号发生器（研发调参 & 谐振扫频利器） ----
-        sig_box = QGroupBox("实时闭环信号 && 扫频激励发生器（搭配示波器 FFT 快速定位带宽与机械谐振）")
+        top_left.addWidget(ctrl_box, 1)
+        left_col.addLayout(top_left, 4)
+
+        # 左下：实时闭环信号 & 扫频激励发生器
+        sig_box = QGroupBox("实时闭环信号 && 扫频激励发生器（搭配示波器 FFT / Bode 快速定位带宽与机械谐振）")
         sg_lay = QVBoxLayout(sig_box)
+        sg_lay.setSpacing(8)
         sg_r1 = QHBoxLayout()
-        sg_r1.addWidget(QLabel("波形:"))
+        sg_r1.addWidget(QLabel("激励波形:"))
         self.sig_wave_combo = QComboBox()
         for code, label in SIGNAL_WAVEFORMS:
             self.sig_wave_combo.addItem(label, code)
-        sg_r1.addWidget(self.sig_wave_combo)
+        sg_r1.addWidget(self.sig_wave_combo, 1)
 
         sg_r1.addWidget(QLabel("幅值:"))
         self.sig_amp_spin = QDoubleSpinBox()
@@ -230,74 +246,83 @@ class DashboardTab(QWidget):
         self.btn_sig_run = QPushButton("▶ 启动激励")
         self.btn_sig_run.setObjectName("primaryBtn")
         self.btn_sig_run.setCheckable(True)
+        self.btn_sig_run.setMinimumWidth(116)
         self.btn_sig_run.toggled.connect(self._toggle_signal_generator)
         sg_r2.addWidget(self.btn_sig_run)
         sg_lay.addLayout(sg_r2)
 
-        self.lbl_sig_status = QLabel("激励器待机（选择速度/电流/位置模式后启动，按 Esc 急停将立即中止）。")
-        self.lbl_sig_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_sig_status = QLabel("● 激励器待机 — 选择速度/电流/位置闭环后点击启动，按 Esc 急停将立即中止。")
+        self.lbl_sig_status.setFixedHeight(30)
+        self.lbl_sig_status.setStyleSheet(
+            "background-color: #080E1B; border: 1px solid #1C2B45; border-radius: 6px; "
+            "padding: 4px 10px; color: #8BA4C4; font-size: 11.5px;"
+        )
         sg_lay.addWidget(self.lbl_sig_status)
+        left_col.addWidget(sig_box, 0)
 
-        ctrl_lay.addWidget(sig_box)
-        ctrl_lay.addStretch(1)
-        body.addWidget(ctrl_box, 3)
+        body.addLayout(left_col, 11)
 
-        # 右栏：实时安全监控、DRV8323RS 解码与仿真故障注入
-        fault_box = QGroupBox("安全状态监控与故障诊断")
+        # === 右侧安全监控、DRV8323RS 位级芯片灯阵与故障注入 ===
+        fault_box = QGroupBox("安全状态监控与 DRV8323RS 位级故障诊断")
         fault_lay = QVBoxLayout(fault_box)
+        fault_lay.setSpacing(8)
 
         self.lbl_fault_banner = QLabel("● 系统就绪 — 无活动故障")
         self.lbl_fault_banner.setStyleSheet(
-            "background-color: #14532D; color: #BBF7D0; padding: 8px; border-radius: 6px; font-weight: 700;"
+            "background-color: rgba(16, 185, 129, 0.16); color: #6EE7B7; "
+            "border: 1px solid #10B981; border-left: 4px solid #34D399; "
+            "padding: 7px 10px; border-radius: 7px; font-weight: 700;"
         )
         fault_lay.addWidget(self.lbl_fault_banner)
+
+        # TI DRV8323RS 12 颗核心位级芯片指示灯矩阵
+        self.drv_bit_matrix = Drv8323BitMatrix()
+        fault_lay.addWidget(self.drv_bit_matrix)
 
         self.fault_detail = QTextEdit()
         self.fault_detail.setReadOnly(True)
         self.fault_detail.setPlaceholderText("发生保护停机或执行 DRV8323RS 寄存器解码时，此处显示逐位中文排障指引...")
         fault_lay.addWidget(self.fault_detail, 1)
 
-        flt_btn_row = QHBoxLayout()
-        self.btn_clear_fault = QPushButton("清除锁存故障 (error_flag=0)")
-        self.btn_clear_fault.setObjectName("primaryBtn")
-        self.btn_clear_fault.clicked.connect(self._on_clear_fault)
-        flt_btn_row.addWidget(self.btn_clear_fault)
-        fault_lay.addLayout(flt_btn_row)
-
-        # TI DRV8323RS 预驱 SPI 0x00 / 0x01 位级诊断条
-        drv_box = QGroupBox("DRV8323RS 预驱故障寄存器解码器 (0x00 Fault1 / 0x01 VGS2)")
-        drv_lay = QHBoxLayout(drv_box)
-        drv_lay.addWidget(QLabel("0x00:"))
+        # DRV8323RS SPI 0x00 / 0x01 解码条 + 清除故障
+        drv_row = QHBoxLayout()
+        drv_row.setSpacing(6)
+        drv_row.addWidget(QLabel("0x00:"))
         self.drv_r0_edit = QLineEdit("0x0601")
-        self.drv_r0_edit.setMaximumWidth(78)
-        drv_lay.addWidget(self.drv_r0_edit)
-        drv_lay.addWidget(QLabel("0x01:"))
+        self.drv_r0_edit.setMaximumWidth(74)
+        drv_row.addWidget(self.drv_r0_edit)
+        drv_row.addWidget(QLabel("0x01:"))
         self.drv_r1_edit = QLineEdit("0x0040")
-        self.drv_r1_edit.setMaximumWidth(78)
-        drv_lay.addWidget(self.drv_r1_edit)
+        self.drv_r1_edit.setMaximumWidth(74)
+        drv_row.addWidget(self.drv_r1_edit)
         btn_drv_dec = QPushButton("位级解码")
         btn_drv_dec.setObjectName("primaryBtn")
         btn_drv_dec.clicked.connect(self.decode_drv8323_inputs)
-        drv_lay.addWidget(btn_drv_dec)
-        fault_lay.addWidget(drv_box)
+        drv_row.addWidget(btn_drv_dec)
+
+        self.btn_clear_fault = QPushButton("清除锁存故障")
+        self.btn_clear_fault.clicked.connect(self._on_clear_fault)
+        drv_row.addWidget(self.btn_clear_fault)
+        fault_lay.addLayout(drv_row)
 
         # 离线仿真专属故障注入区（演示 64 帧故障黑匣子自动捕获回放）
-        self.sim_inject_box = QGroupBox("虚拟仿真实验室：一键故障注入（自动触发 64 帧黑匣子回放）")
+        self.sim_inject_box = QGroupBox("虚拟仿真实验室：一键故障注入（触发 64 帧黑匣子）")
         sim_lay = QHBoxLayout(self.sim_inject_box)
-        btn_inj_drv = QPushButton("注入 DRV8323RS nFAULT")
+        sim_lay.setSpacing(6)
+        btn_inj_drv = QPushButton("注入 DRV8323 nFAULT")
         btn_inj_drv.setObjectName("warnBtn")
         btn_inj_drv.clicked.connect(lambda: self._inject_sim_fault(1 << 11, "DRV8323RS 预驱故障"))
         btn_inj_ocp = QPushButton("注入瞬时过流 OCP")
         btn_inj_ocp.setObjectName("warnBtn")
         btn_inj_ocp.clicked.connect(lambda: self._inject_sim_fault(1 << 0, "瞬时快速过流"))
-        btn_inj_ovp = QPushButton("注入母线过压 OVP")
+        btn_inj_ovp = QPushButton("注入过压 OVP")
         btn_inj_ovp.clicked.connect(lambda: self._inject_sim_fault(1 << 2, "母线过压保护"))
         sim_lay.addWidget(btn_inj_drv)
         sim_lay.addWidget(btn_inj_ocp)
         sim_lay.addWidget(btn_inj_ovp)
         fault_lay.addWidget(self.sim_inject_box)
 
-        body.addWidget(fault_box, 2)
+        body.addWidget(fault_box, 8)
         root.addLayout(body, 1)
         self._on_mode_ui_changed()
 
@@ -306,8 +331,17 @@ class DashboardTab(QWidget):
         if not connected:
             self.v_state.setText("未连接")
             self.s_state.setText("")
+            self.rotor_compass.update_state(
+                elec_angle_deg=0.0,
+                speed_rpm=0.0,
+                id_a=0.0,
+                iq_a=0.0,
+                power_w=0.0,
+                state_text="离线待机",
+                connected=False,
+            )
         else:
-            self.s_state.setText(info[:36])
+            self.s_state.setText(info[:34])
 
     def _on_mode_ui_changed(self) -> None:
         code = int(self.mode_combo.currentData() or 0)
@@ -320,7 +354,7 @@ class DashboardTab(QWidget):
             self.target_spin.setRange(-20.0, 20.0)
             self.target_spin.setSingleStep(0.2)
         elif code == KPCD_STATE_SPEED:
-            self.lbl_target.setText("目标机械转速 (rad/s):")
+            self.lbl_target.setText("目标转速 (rad/s):")
             self.target_spin.setRange(-200.0, 200.0)
             self.target_spin.setSingleStep(1.0)
         elif code in (KPCD_STATE_POSITION, KPCD_STATE_TP_PROFILE, KPCD_STATE_IMPEDANCE):
@@ -328,7 +362,7 @@ class DashboardTab(QWidget):
             self.target_spin.setRange(-500.0, 500.0)
             self.target_spin.setSingleStep(0.25)
         else:
-            self.lbl_target.setText("目标值 (当前为悬空模式):")
+            self.lbl_target.setText("目标值 (当前悬空):")
 
     def _sync_slider_from_spin(self, val: float) -> None:
         self.target_slider.blockSignals(True)
@@ -369,7 +403,6 @@ class DashboardTab(QWidget):
                 return
             code = int(self.mode_combo.currentData() or 0)
             if code == 0:
-                # 若当前为 IDLE，自动切入速度闭环方便立即体验
                 self.mode_combo.setCurrentIndex(3)
                 self._apply_mode()
             self._sig_t0 = time.monotonic()
@@ -406,16 +439,17 @@ class DashboardTab(QWidget):
         self.target_spin.setValue(val)
         self.target_spin.blockSignals(False)
         self._send_target_value(val, silent=True)
-        self.lbl_sig_status.setText(f"实时激励中：{cfg.waveform} | f={inst_f:.2f} Hz | 给定={val:+.3f}")
+        self.lbl_sig_status.setText(f"● 实时激励中：{cfg.waveform}  |  f = {inst_f:.2f} Hz  |  给定 = {val:+.3f}")
 
     def decode_drv8323_inputs(self) -> None:
-        """解码输入框中的 TI DRV8323RS SPI 0x00 / 0x01 故障状态字并展示逐位中文排障指引。"""
+        """解码输入框中的 TI DRV8323RS SPI 0x00 / 0x01 故障状态字，刷新芯片灯阵与逐位中文排障指引。"""
         try:
             r0 = int(self.drv_r0_edit.text().strip() or "0", 0)
             r1 = int(self.drv_r1_edit.text().strip() or "0", 0)
         except ValueError as exc:
             self.session.errorOccurred.emit(f"DRV8323RS 寄存器十六进制格式无效: {exc}")
             return
+        self.drv_bit_matrix.update_regs(r0, r1)
         diag = decode_drv8323_status(r0, r1)
         self.fault_detail.setPlainText(diag.format_report_zh())
         self.session.statusMessage.emit(f"已完成 DRV8323RS 故障寄存器解码 (0x00=0x{r0 & 0x7FF:03X}, 0x01=0x{r1 & 0x7FF:03X})")
@@ -475,6 +509,7 @@ class DashboardTab(QWidget):
             return
         try:
             self.session.client.clear_fault()
+            self.drv_bit_matrix.update_regs(0, 0)
             self.session.statusMessage.emit("已发送清除锁存故障指令 (error_flag=0)")
         except Exception as exc:
             self.session.errorOccurred.emit(f"清除故障失败: {exc}")
@@ -488,44 +523,67 @@ class DashboardTab(QWidget):
     def on_telemetry(self, tel: TelemetrySnapshot) -> None:
         self._last_tel = tel
         self.v_vbus.setText(f"{tel.vbus_v:.2f} V")
-        self.s_vbus.setText(f"估算母线电流 Ibus: {tel.ibus_a:+.2f} A")
+        self.s_vbus.setText(f"Ibus {tel.ibus_a:+.2f} A")
+        self.card_vbus.push_sample(tel.vbus_v)
 
         self.v_curr.setText(f"{tel.iq_a:+.2f} A")
-        self.s_curr.setText(f"Id: {tel.id_a:+.2f} A | 电角: {tel.elec_angle_deg:.1f}°")
+        self.s_curr.setText(f"Id {tel.id_a:+.2f} A · θe {tel.elec_angle_deg:.0f}°")
+        self.card_curr.push_sample(tel.iq_a)
 
         self.v_spd.setText(f"{tel.speed_rpm:+.1f} RPM")
         self.s_spd.setText(f"{tel.speed_rad_s:+.2f} rad/s")
+        self.card_spd.push_sample(tel.speed_rpm)
 
         self.v_pos.setText(f"{tel.pos_rev:+.4f} rev")
-        self.s_pos.setText(f"单圈角: {tel.enc_single_deg:.1f}° | 规划态: {tel.tp_state}")
+        self.s_pos.setText(f"单圈 {tel.enc_single_deg:.1f}° · TP {tel.tp_state}")
+        self.card_pos.push_sample(tel.pos_rev)
 
         self.v_temp.setText(f"{tel.temp_motor_c:.1f} °C")
         self.s_temp.setText("高温软降额告警！" if (tel.warn_flag & 0x80) else "绕组温度正常")
+        self.card_temp.push_sample(tel.temp_motor_c)
 
         st_label = KPCD_STATE_LABELS.get(tel.state, f"STATE={tel.state}")
-        self.v_state.setText(st_label.split(" ")[0].rstrip(":") + " " + st_label.split(" ")[1])
+        parts = st_label.split(" ")
+        short_state = f"{parts[0].rstrip(':')} {parts[1]}" if len(parts) >= 2 else st_label
+        self.v_state.setText(short_state)
+
+        self.rotor_compass.update_state(
+            elec_angle_deg=tel.elec_angle_deg,
+            speed_rpm=tel.speed_rpm,
+            id_a=tel.id_a,
+            iq_a=tel.iq_a,
+            power_w=abs(tel.vbus_v * tel.ibus_a),
+            state_text=short_state,
+            connected=True,
+        )
 
         errors, warns = decode_kpcd_status_flags(tel.error_flag, tel.error_flag2, tel.warn_flag)
         if errors:
             self._had_active_fault = True
             self.lbl_fault_banner.setText(f"⚠ 保护触发：{'; '.join(errors)}")
             self.lbl_fault_banner.setStyleSheet(
-                "background-color: #7F1D1D; color: #FECACA; padding: 8px; border-radius: 6px; font-weight: 700;"
+                "background-color: rgba(239, 68, 68, 0.20); color: #FCA5A5; "
+                "border: 1px solid #EF4444; border-left: 4px solid #F87171; "
+                "padding: 7px 10px; border-radius: 7px; font-weight: 700;"
             )
             self.fault_detail.setPlainText(
                 f"error_flag=0x{tel.error_flag:02X}, error_flag2=0x{tel.error_flag2:02X}, warn_flag=0x{tel.warn_flag:02X}\n"
                 + "\n".join(f"• {e}" for e in errors)
-                + "\n\n建议：请先切换至【故障黑匣子】页签查看事故前后 64 帧电流/母线录波，或用上方 DRV8323RS 解码器定位桥臂。"
+                + "\n\n建议：请切换至左侧【故障黑匣子】查看事故前后 64 帧录波，或用下方 DRV8323RS 解码器定位桥臂。"
             )
         elif warns:
             self.lbl_fault_banner.setText(f"▲ 系统预警：{'; '.join(warns)}")
             self.lbl_fault_banner.setStyleSheet(
-                "background-color: #78350F; color: #FDE68A; padding: 8px; border-radius: 6px; font-weight: 700;"
+                "background-color: rgba(245, 158, 11, 0.18); color: #FDE68A; "
+                "border: 1px solid #F59E0B; border-left: 4px solid #FBBF24; "
+                "padding: 7px 10px; border-radius: 7px; font-weight: 700;"
             )
         else:
             self.lbl_fault_banner.setText("● 系统正常 — 无锁存故障")
             self.lbl_fault_banner.setStyleSheet(
-                "background-color: #14532D; color: #BBF7D0; padding: 8px; border-radius: 6px; font-weight: 700;"
+                "background-color: rgba(16, 185, 129, 0.16); color: #6EE7B7; "
+                "border: 1px solid #10B981; border-left: 4px solid #34D399; "
+                "padding: 7px 10px; border-radius: 7px; font-weight: 700;"
             )
             if self._had_active_fault:
                 self._had_active_fault = False
