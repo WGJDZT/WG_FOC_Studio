@@ -5,10 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from PySide6.QtWidgets import QApplication
-
-from wg_foc_studio.ui.main_window import MainWindow
-from wg_foc_studio.ui.theme import apply_studio_theme
+from wg_foc_studio import __version__
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,7 +20,18 @@ def main(argv: list[str] | None = None) -> int:
         dest="auto_sim",
         help="启动后自动连接内置虚拟 CDFOC v4.3.1 + PMSM 仿真驱动板",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     args = parser.parse_args(argv)
+
+    # 延迟导入 Qt，确保 --help / --version 命令行查询零开销响应
+    from PySide6.QtWidgets import QApplication
+
+    from wg_foc_studio.ui.main_window import MainWindow
+    from wg_foc_studio.ui.theme import apply_studio_theme
 
     app = QApplication(sys.argv)
     apply_studio_theme(app)

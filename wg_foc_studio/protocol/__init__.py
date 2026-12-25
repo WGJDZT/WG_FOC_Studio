@@ -21,6 +21,7 @@ from .can_mit import (
     unpack_mit_feedback,
 )
 from .crc16 import crc16_modbus, crc16_modbus_update
+from .drv8323 import Drv8323BitInfo, Drv8323Diagnosis, decode_drv8323_status
 from .fault_codes import (
     FOC_FAULT_DEFS,
     FaultInfo,
@@ -112,6 +113,8 @@ __all__ = [
     "CanMitFeedback",
     "DEFAULT_CUR_SCALE",
     "DEG_TO_COUNTS",
+    "Drv8323BitInfo",
+    "Drv8323Diagnosis",
     "FOC_FAULT_DEFS",
     "FaultInfo",
     "KPCD_IAP_CMD_CAL_CRC",
@@ -166,6 +169,7 @@ __all__ = [
     "build_search_request",
     "crc16_modbus",
     "crc16_modbus_update",
+    "decode_drv8323_status",
     "decode_foc_fault_flags",
     "decode_kpcd_status_flags",
     "decode_ret8",

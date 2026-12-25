@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from wg_foc_studio.protocol import (
     DEFAULT_CUR_SCALE,
+    KPCD_MAC_BROADCAST,
     KPCD_MAC_HOST_DEFAULT,
     KPCD_MAC_SLAVE_DEFAULT,
     KPCD_PORT_DBG_PRINT,
@@ -89,6 +90,18 @@ class DiscoveredDevice:
     info: str
 
 
+@dataclass(frozen=True)
+class LinkStats:
+    """主通信链路实时健康诊断快照（用于状态栏实时显示 RTT、帧率与误码率）。"""
+
+    tx_frames: int
+    rx_frames: int
+    timeout_count: int
+    crc_errors: int
+    last_rtt_ms: float
+    avg_rtt_ms: float
+
+
 class KpcdTimeoutError(TimeoutError):
     """KPCD 主站请求超时异常。"""
 
@@ -106,7 +119,8 @@ class KpcdClient:
     - 总线多节点广播扫描（端口 0x01 子命令 0x10）；
     - 端口 0x06 qxchg 快速通道；
     - 端口 0x08 IAP Flash 擦除/写入/回读/CRC16；
-    - TX/RX 全帧监听器（供开发者实时抓包分析）与端口 0x09 调试文本监听。
+    - 单播 + 广播 0xFF 多轴联合急停保护；
+    - 实时 RTT / 误码 / 超时链路健康统计与 TX/RX 全帧监听器。
     """
 
     def __init__(
@@ -128,6 +142,23 @@ class KpcdClient:
         self._src_port_seq = 0x40
         self._packet_listeners: list[Callable[[PacketEvent], None]] = []
         self._dbg_print_listeners: list[Callable[[str], None]] = []
+        self._tx_frames = 0
+        self._rx_frames = 0
+        self._timeout_count = 0
+        self._last_rtt_ms = 0.0
+        self._avg_rtt_ms = 0.0
+
+    def get_link_stats(self) -> LinkStats:
+        """返回线程安全的链路往返延时、收发计数与 CRC 误码统计快照。"""
+        with self._lock:
+            return LinkStats(
+                tx_frames=self._tx_frames,
+                rx_frames=self._rx_frames,
+                timeout_count=self._timeout_count,
+                crc_errors=self._parser.crc_errors,
+                last_rtt_ms=self._last_rtt_ms,
+                avg_rtt_ms=self._avg_rtt_ms,
+            )
 
     def add_packet_listener(self, cb: Callable[[PacketEvent], None]) -> None:
         self._packet_listeners.append(cb)
@@ -160,6 +191,7 @@ class KpcdClient:
         """发送一条完整 KPCD 原始帧并推送至抓包器。"""
         with self._lock:
             self.transport.write(raw)
+            self._tx_frames += 1
             parsed = KpcdStreamParser().feed(raw)
             if parsed:
                 self._emit_packet("TX", parsed[0])
@@ -177,11 +209,13 @@ class KpcdClient:
         with self._lock:
             # 发送前排空陈旧字节
             self._drain_async_unlocked()
+            t_req = time.monotonic()
             self.send_raw_frame(raw_req)
-            deadline = time.monotonic() + tmo
+            deadline = t_req + tmo
             while True:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
+                    self._timeout_count += 1
                     raise KpcdTimeoutError(
                         f"KPCD 应答超时 (port=0x{expect_src_port:02X}, mac=0x{(expect_mac if expect_mac is not None else self.target_mac):02X})"
                     )
@@ -189,6 +223,7 @@ class KpcdClient:
                 if not chunk:
                     continue
                 for frame in self._parser.feed(chunk):
+                    self._rx_frames += 1
                     self._emit_packet("RX", frame)
                     if frame.src_port == KPCD_PORT_DBG_PRINT or frame.dst_port == KPCD_PORT_DBG_PRINT:
                         text = frame.payload.decode("utf-8", errors="replace")
@@ -200,6 +235,11 @@ class KpcdClient:
                         and frame.dst_port == expect_dst_port
                         and (expect_mac is None or frame.src_mac == expect_mac)
                     ):
+                        rtt_ms = (time.monotonic() - t_req) * 1000.0
+                        self._last_rtt_ms = rtt_ms
+                        self._avg_rtt_ms = (
+                            rtt_ms if self._avg_rtt_ms <= 0.0 else (0.8 * self._avg_rtt_ms + 0.2 * rtt_ms)
+                        )
                         return frame
 
     def _drain_async_unlocked(self) -> None:
@@ -331,8 +371,15 @@ class KpcdClient:
 
     # ==================== 系统控制快捷方法 ====================
 
-    def emergency_stop(self) -> None:
-        """急停：立刻写 state=0 (IDLE) 并连续无回复加固一次，确保毫秒级悬空封波。"""
+    def emergency_stop(self, *, broadcast_all: bool = True) -> None:
+        """急停：立刻对当前目标节点下发 state=0 (IDLE)，并可选向总线广播 0xFF 联合停机全部节点。"""
+        if broadcast_all:
+            try:
+                self.write_reg_bytes(
+                    0x0400, b"\x00", no_reply=True, mac=KPCD_MAC_BROADCAST
+                )
+            except Exception:
+                pass
         try:
             self.write_register("state", 0, no_reply=True)
             self.write_register("state", 0, no_reply=False)

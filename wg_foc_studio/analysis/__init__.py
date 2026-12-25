@@ -12,12 +12,15 @@ from .autotune import (
     design_lqr_speed,
 )
 from .dsp import SpectrumResult, StepMetrics, analyze_step_response, compute_fft_spectrum
+from .siggen import SIGNAL_WAVEFORMS, SignalGenConfig, eval_signal_sample
 
 __all__ = [
     "AdrcSpeedResult",
     "CurrentPiResult",
     "LqrPosResult",
     "LqrSpeedResult",
+    "SIGNAL_WAVEFORMS",
+    "SignalGenConfig",
     "SpectrumResult",
     "StepMetrics",
     "analyze_step_response",
@@ -27,4 +30,5 @@ __all__ = [
     "compute_fft_spectrum",
     "design_lqr_pos",
     "design_lqr_speed",
+    "eval_signal_sample",
 ]

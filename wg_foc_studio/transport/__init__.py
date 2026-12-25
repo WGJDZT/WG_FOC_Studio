@@ -6,6 +6,7 @@ from .base import (
     KpcdClient,
     KpcdProtocolError,
     KpcdTimeoutError,
+    LinkStats,
     PacketEvent,
 )
 from .can_transport import CanMitSession
@@ -19,6 +20,7 @@ __all__ = [
     "KpcdClient",
     "KpcdProtocolError",
     "KpcdTimeoutError",
+    "LinkStats",
     "PacketEvent",
     "SerialByteTransport",
     "SerialPortInfo",

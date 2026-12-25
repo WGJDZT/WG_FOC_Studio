@@ -6,8 +6,10 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from wg_foc_studio.config import default_macros_dir
 from wg_foc_studio.protocol import (
     COUNTS_PER_REV,
     KPCD_STATE_IDLE,
@@ -224,3 +226,32 @@ def run_macro_recipe(
     elapsed = time.monotonic() - t0
     emit(f"{'✅ 全部通过' if passed else '❌ 执行失败'} — 用时 {elapsed:.2f} s")
     return MacroRunReport(recipe_name=recipe.name, passed=passed, logs=logs, elapsed_s=elapsed)
+
+
+def discover_user_macros(macros_dir: Path | None = None) -> list[tuple[Path, MacroRecipe]]:
+    """自动扫描用户自定义宏目录中的 *.json 配方文件（跳过非法 JSON 避免阻塞启动）。"""
+    folder = macros_dir if macros_dir is not None else default_macros_dir()
+    if not folder.is_dir():
+        return []
+    discovered: list[tuple[Path, MacroRecipe]] = []
+    for p in sorted(folder.glob("*.json")):
+        try:
+            recipe = MacroRecipe.from_json(p.read_text(encoding="utf-8"))
+            discovered.append((p, recipe))
+        except Exception:
+            continue
+    return discovered
+
+
+def save_user_macro(recipe: MacroRecipe, macros_dir: Path | None = None, filename: str = "") -> Path:
+    """将自定义测试宏配方持久化保存为用户宏目录下的 .json 文件。"""
+    folder = macros_dir if macros_dir is not None else default_macros_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    if filename:
+        stem = Path(filename).stem
+    else:
+        safe = "".join(ch if (ch.isalnum() or ch in ("_", "-", " ")) else "_" for ch in recipe.name).strip()
+        stem = safe or "custom_macro"
+    target = folder / f"{stem}.json"
+    target.write_text(recipe.to_json(), encoding="utf-8")
+    return target
