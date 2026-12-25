@@ -137,6 +137,51 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
         while time.monotonic() < deadline and "RTT:" not in win.lbl_link_health.text():
             _pump_events(app, 0.04)
         assert "RTT:" in win.lbl_link_health.text()
+
+        # 13. 示波器专业分析：边沿触发单次捕获 + dq 矢量圆 + 闭环扫频实测 Bode
+        win.dashboard_tab._on_clear_fault()
+        win.scope_tab.analyzer_tabs.setCurrentIndex(1)
+        win.scope_tab._refresh_xy_plots()
+        assert "|Is|=" in win.scope_tab.lbl_xy_info.text()
+
+        win.scope_tab.trig_mode_combo.setCurrentIndex(1)
+        win.scope_tab.trig_level_spin.setValue(4.0)
+        win.scope_tab.arm_trigger()
+        win.dashboard_tab.mode_combo.setCurrentIndex(3)
+        win.dashboard_tab._apply_mode()
+        win.dashboard_tab.target_spin.setValue(12.0)
+        win.dashboard_tab._send_target()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not win.scope_tab._paused:
+            _pump_events(app, 0.03)
+        assert win.scope_tab._paused
+        win.scope_tab.trig_mode_combo.setCurrentIndex(0)
+        win.scope_tab.btn_pause.setChecked(False)
+
+        win.scope_tab.start_closed_loop_bode_sweep(duration_s=1.0)
+        deadline = time.monotonic() + 2.2
+        while time.monotonic() < deadline and win.scope_tab._bode_active:
+            _pump_events(app, 0.02)
+        assert "实测完成" in win.scope_tab.lbl_bode_result.text()
+        assert win.scope_tab.bode_mag_curve.xData is not None
+        assert len(win.scope_tab.bode_mag_curve.xData) >= 5
+
+        # 14. 调参台 C 头文件文本生成 + 主窗口一键导出 HTML 调试验收报告
+        assert "#define WG_TUNED_IQ_KP" in win.tuning_tab.build_c_header_text()
+        report_file = tmp_path / "gui_report.html"
+        saved_rep = win.export_commissioning_report(report_file)
+        assert saved_rep is not None and report_file.is_file()
+        assert "<svg" in report_file.read_text(encoding="utf-8")
+
+        # 15. 切换至【虚拟 3 轴 RS-485】模式并验证自动发现 3 节点 (0x01/0x02/0x03) 与节点快切
+        win._toggle_connect()  # 断开单轴
+        win.conn_mode_combo.setCurrentIndex(1)  # 虚拟 3 轴 RS-485
+        win._toggle_connect()
+        _pump_events(app, 0.15)
+        assert len(win._discovered_nodes) == 3
+        win._select_bus_node(0x02)
+        assert win.mac_spin.value() == 0x02
+        assert "0x02" in win.lbl_conn_badge.text()
     finally:
         win.close()
         _pump_events(app, 0.05)

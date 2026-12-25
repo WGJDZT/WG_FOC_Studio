@@ -40,10 +40,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Verify dependency integrity and CLI entry point
+      - name: Verify dependency integrity and CLI entry points
         run: |
           pip check
           wg-foc-studio --version
+          wg-foc-cli --version
+          wg-foc-cli --sim-multi scan
+          wg-foc-cli drv8323 0x0601 0x0040
 
       - name: Ruff static lint
         run: ruff check wg_foc_studio tests scripts
