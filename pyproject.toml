@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wg-foc-studio"
+version = "1.0.0"
+description = "WG_FOC Studio — 面向 WG_FOC 永磁同步电机矢量控制框架的高效率跨平台调试上位机"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "WGJDZT" }]
+keywords = ["foc", "pmsm", "motor-control", "kpcd", "cdbus", "vofa", "can-mit", "pyside6"]
+dependencies = [
+    "PySide6>=6.6",
+    "pyqtgraph>=0.13.3",
+    "numpy>=1.24",
+    "pyserial>=3.5",
+    "python-can>=4.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+    "pyinstaller>=6.0",
+]
+
+[project.scripts]
+wg-foc-studio = "wg_foc_studio.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["wg_foc_studio*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

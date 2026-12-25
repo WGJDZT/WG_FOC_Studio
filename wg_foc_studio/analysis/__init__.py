@@ -1,0 +1,30 @@
+"""信号分析与控制器自整定引擎导出。"""
+
+from .autotune import (
+    AdrcSpeedResult,
+    CurrentPiResult,
+    LqrPosResult,
+    LqrSpeedResult,
+    calc_adrc_params,
+    calc_current_pi_pole_zero,
+    calc_notch_bode,
+    design_lqr_pos,
+    design_lqr_speed,
+)
+from .dsp import SpectrumResult, StepMetrics, analyze_step_response, compute_fft_spectrum
+
+__all__ = [
+    "AdrcSpeedResult",
+    "CurrentPiResult",
+    "LqrPosResult",
+    "LqrSpeedResult",
+    "SpectrumResult",
+    "StepMetrics",
+    "analyze_step_response",
+    "calc_adrc_params",
+    "calc_current_pi_pole_zero",
+    "calc_notch_bode",
+    "compute_fft_spectrum",
+    "design_lqr_pos",
+    "design_lqr_speed",
+]
