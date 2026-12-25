@@ -11,6 +11,7 @@ from .base import (
 )
 from .can_transport import CanMitSession
 from .serial_transport import SerialByteTransport, SerialPortInfo, list_serial_ports
+from .virtual_bus import VirtualMultiAxisBusTransport
 from .virtual_pmsm import VirtualCdfocTransport
 
 __all__ = [
@@ -25,5 +26,6 @@ __all__ = [
     "SerialByteTransport",
     "SerialPortInfo",
     "VirtualCdfocTransport",
+    "VirtualMultiAxisBusTransport",
     "list_serial_ports",
 ]

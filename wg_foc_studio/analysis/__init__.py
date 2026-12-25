@@ -11,12 +11,14 @@ from .autotune import (
     design_lqr_pos,
     design_lqr_speed,
 )
+from .bode import EmpiricalBodeResult, compute_empirical_bode
 from .dsp import SpectrumResult, StepMetrics, analyze_step_response, compute_fft_spectrum
 from .siggen import SIGNAL_WAVEFORMS, SignalGenConfig, eval_signal_sample
 
 __all__ = [
     "AdrcSpeedResult",
     "CurrentPiResult",
+    "EmpiricalBodeResult",
     "LqrPosResult",
     "LqrSpeedResult",
     "SIGNAL_WAVEFORMS",
@@ -27,6 +29,7 @@ __all__ = [
     "calc_adrc_params",
     "calc_current_pi_pole_zero",
     "calc_notch_bode",
+    "compute_empirical_bode",
     "compute_fft_spectrum",
     "design_lqr_pos",
     "design_lqr_speed",

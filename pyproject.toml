@@ -28,6 +28,7 @@ dev = [
 
 [project.scripts]
 wg-foc-studio = "wg_foc_studio.__main__:main"
+wg-foc-cli = "wg_foc_studio.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["wg_foc_studio*"]
