@@ -8,7 +8,7 @@ from collections import deque
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from wg_foc_studio.analysis import analyze_step_response, compute_fft_spectrum
-from wg_foc_studio.protocol import TelemetrySnapshot
+from wg_foc_studio.protocol import KPCD_STATE_SPEED, RAD_TO_COUNTS, TelemetrySnapshot
 from wg_foc_studio.ui.session_controller import StudioSession
 from wg_foc_studio.ui.theme import SCOPE_COLORS
 
@@ -33,7 +33,9 @@ KPCD_TEL_NAMES = ("Iq (A)", "Id (A)", "转速 (rad/s)", "位置 (rev)", "母线�
 
 
 class ScopeTab(QWidget):
-    """硬件加速 8 通道实时示波器 + 十字测量游标 + 实时 FFT 频谱 + 阶跃指标分析。"""
+    """硬件加速 8 通道实时示波器 + 十字测量游标 + 实时 FFT/陷波联动 + 一键阶跃自测。"""
+
+    applyNotchFrequencyRequested = Signal(float)
 
     def __init__(self, session: StudioSession, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -44,6 +46,8 @@ class ScopeTab(QWidget):
         self._t_buf: deque[float] = deque(maxlen=self._max_pts)
         self._ch_bufs: list[deque[float]] = [deque(maxlen=self._max_pts) for _ in range(8)]
         self._est_fs_hz = 200.0
+        self._last_fft_peak_hz: float | None = None
+        self._step_test_active = False
 
         self._build_ui()
 
@@ -54,6 +58,7 @@ class ScopeTab(QWidget):
 
         self.session.scopeSamplesBatch.connect(self._on_vofa_batch)
         self.session.telemetryUpdated.connect(self._on_kpcd_telemetry)
+        self.session.emergencyStopTriggered.connect(self._abort_auto_step)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -124,15 +129,20 @@ class ScopeTab(QWidget):
             pen = pg.mkPen(color=SCOPE_COLORS[i], width=2)
             self.curves.append(self.plot.plot([], [], pen=pen, name=VOFA_DEFAULT_NAMES[i]))
 
-        # 可拖拽双竖直测量游标
+        # 可拖拽双竖直测量游标 + 阶跃目标水平虚线
         self.cursor_a = pg.InfiniteLine(pos=0.0, angle=90, movable=True, pen=pg.mkPen("#FACC15", style=Qt.PenStyle.DashLine))
         self.cursor_b = pg.InfiniteLine(pos=1.0, angle=90, movable=True, pen=pg.mkPen("#F472B6", style=Qt.PenStyle.DashLine))
+        self.step_ref_line = pg.InfiniteLine(
+            pos=0.0, angle=0, movable=False, pen=pg.mkPen("#4ADE80", width=1.5, style=Qt.PenStyle.DotLine)
+        )
         self.cursor_a.setVisible(False)
         self.cursor_b.setVisible(False)
+        self.step_ref_line.setVisible(False)
         self.cursor_a.sigPositionChanged.connect(self._update_cursor_readout)
         self.cursor_b.sigPositionChanged.connect(self._update_cursor_readout)
         self.plot.addItem(self.cursor_a)
         self.plot.addItem(self.cursor_b)
+        self.plot.addItem(self.step_ref_line)
         splitter.addWidget(self.plot)
 
         # 下半区：实时 FFT 频谱与阶跃指标分析（开发者调试利器）
@@ -152,16 +162,26 @@ class ScopeTab(QWidget):
         btn_fft.clicked.connect(self.run_fft_analysis)
         dsp_ctrl.addWidget(btn_fft)
 
-        dsp_ctrl.addWidget(QLabel("阶跃目标值:"))
+        self.btn_apply_notch = QPushButton("一键填入陷波器")
+        self.btn_apply_notch.setEnabled(False)
+        self.btn_apply_notch.clicked.connect(self._emit_apply_notch)
+        dsp_ctrl.addWidget(self.btn_apply_notch)
+
+        dsp_ctrl.addWidget(QLabel("阶跃目标:"))
         self.step_target_spin = QDoubleSpinBox()
         self.step_target_spin.setRange(-1000.0, 1000.0)
-        self.step_target_spin.setValue(10.0)
+        self.step_target_spin.setValue(12.0)
         dsp_ctrl.addWidget(self.step_target_spin)
 
         btn_step = QPushButton("评估阶跃指标")
         btn_step.setObjectName("successBtn")
         btn_step.clicked.connect(self.run_step_analysis)
         dsp_ctrl.addWidget(btn_step)
+
+        self.btn_auto_step = QPushButton("一键速度阶跃自测")
+        self.btn_auto_step.setObjectName("warnBtn")
+        self.btn_auto_step.clicked.connect(self.run_auto_speed_step_test)
+        dsp_ctrl.addWidget(self.btn_auto_step)
 
         dsp_ctrl.addStretch(1)
         self.lbl_cursor = QLabel("游标: 未启用")
@@ -289,15 +309,28 @@ class ScopeTab(QWidget):
         ch = int(self.dsp_ch_combo.currentData() or 0)
         if len(self._ch_bufs[ch]) < 16:
             self.lbl_dsp_result.setText("采样点数不足，请先连接设备采集至少 16 点。")
+            self._last_fft_peak_hz = None
+            self.btn_apply_notch.setEnabled(False)
             return
         y = np.fromiter(self._ch_bufs[ch], dtype=np.float64)
         spec = compute_fft_spectrum(y, self._est_fs_hz)
         self.fft_curve.setData(spec.freqs_hz, spec.mag_db)
         if spec.peaks:
+            # 优先选取 >= 3 Hz 的非低频漂移机械谐振峰作为陷波推荐频率，无则取第一峰值
+            notch_cand = next((f for f, _ in spec.peaks if f >= 3.0), spec.peaks[0][0])
+            self._last_fft_peak_hz = notch_cand
+            self.btn_apply_notch.setEnabled(True)
+            self.btn_apply_notch.setText(f"填入陷波 ({notch_cand:.1f} Hz)")
             pk_txt = " | ".join(f"Peak{i + 1}: {f:.2f} Hz ({m:.3f})" for i, (f, m) in enumerate(spec.peaks))
             self.lbl_dsp_result.setText(f"FFT 频谱峰值（fs≈{self._est_fs_hz:.1f} Hz）→ {pk_txt}")
         else:
+            self._last_fft_peak_hz = None
+            self.btn_apply_notch.setEnabled(False)
             self.lbl_dsp_result.setText("未检测到明显交流频谱峰值（信号近直流）。")
+
+    def _emit_apply_notch(self) -> None:
+        if self._last_fft_peak_hz is not None:
+            self.applyNotchFrequencyRequested.emit(self._last_fft_peak_hz)
 
     def run_step_analysis(self) -> None:
         ch = int(self.dsp_ch_combo.currentData() or 0)
@@ -306,13 +339,77 @@ class ScopeTab(QWidget):
             return
         t = np.fromiter(self._t_buf, dtype=np.float64)
         y = np.fromiter(self._ch_bufs[ch], dtype=np.float64)
-        m = analyze_step_response(t, y, self.step_target_spin.value())
+        target = self.step_target_spin.value()
+        self.step_ref_line.setPos(target)
+        self.step_ref_line.setVisible(True)
+        m = analyze_step_response(t, y, target)
         rt = f"{m.rise_time_ms:.1f} ms" if m.rise_time_ms is not None else "--"
         st = f"{m.settling_time_ms:.1f} ms" if m.settling_time_ms is not None else "未收敛"
         self.lbl_dsp_result.setText(
             f"阶跃评估 (目标={m.target_val:.2f}) → 上升时间 t_r={rt} | 超调={m.overshoot_pct:.2f}% | "
             f"±2% 调节时间 t_s={st} | 稳态误差={m.steady_state_err:+.4f}"
         )
+
+    def run_auto_speed_step_test(self) -> None:
+        """一键非阻塞速度阶跃自测：清缓存 -> 速度模式阶跃给定 -> 550 ms 后自动评估指标 -> 安全归零。"""
+        if not self.session.is_connected or self.session.client is None:
+            self.lbl_dsp_result.setText("⚠ 请先连接驱动板或虚拟仿真后端再执行一键阶跃自测。")
+            return
+        if self._step_test_active:
+            return
+        target = self.step_target_spin.value()
+        if abs(target) < 0.5:
+            target = 12.0
+            self.step_target_spin.setValue(target)
+
+        self._step_test_active = True
+        self.btn_auto_step.setEnabled(False)
+        if self._paused:
+            self.btn_pause.setChecked(False)
+        self.clear_buffers()
+        # 自动选中转速通道（VOFA 模式为 CH3，KPCD 模式为 CH2）
+        spd_ch = 3 if self.src_combo.currentData() == "vofa" else 2
+        self.dsp_ch_combo.setCurrentIndex(spd_ch)
+        self.step_ref_line.setPos(target)
+        self.step_ref_line.setVisible(True)
+
+        try:
+            self.session.client.write_register("state", KPCD_STATE_SPEED)
+            self.session.client.write_register("tgt_speed", 0)
+            self.lbl_dsp_result.setText(f"▶ 正在执行速度阶跃自测 (0 → {target:+.1f} rad/s)...")
+        except Exception as exc:
+            self._abort_auto_step()
+            self.session.errorOccurred.emit(f"阶跃自测启动失败: {exc}")
+            return
+
+        QTimer.singleShot(80, lambda: self._apply_auto_step_target(target))
+
+    def _apply_auto_step_target(self, target: float) -> None:
+        if not self._step_test_active or self.session.client is None:
+            return
+        try:
+            self.session.client.write_register("tgt_speed", int(round(target * RAD_TO_COUNTS)))
+        except Exception as exc:
+            self._abort_auto_step()
+            self.session.errorOccurred.emit(f"阶跃给定下发失败: {exc}")
+            return
+        QTimer.singleShot(520, self._finish_auto_step)
+
+    def _finish_auto_step(self) -> None:
+        if not self._step_test_active:
+            return
+        self._step_test_active = False
+        self.btn_auto_step.setEnabled(True)
+        self.run_step_analysis()
+        if self.session.client is not None and self.session.is_connected:
+            try:
+                self.session.client.write_register("tgt_speed", 0, no_reply=True)
+            except Exception:
+                pass
+
+    def _abort_auto_step(self) -> None:
+        self._step_test_active = False
+        self.btn_auto_step.setEnabled(True)
 
     def _export_csv(self) -> None:
         if not self._t_buf:

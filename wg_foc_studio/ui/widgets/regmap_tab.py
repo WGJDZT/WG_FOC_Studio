@@ -177,9 +177,10 @@ class RegmapTab(QWidget):
             return
         c = self.session.client
         try:
-            c.refresh_cur_scale()
-            for r in KPCD_REGISTERS:
-                self._live_vals[r.name] = c.read_register(r)
+            with self.session.suspend_polling():
+                c.refresh_cur_scale()
+                for r in KPCD_REGISTERS:
+                    self._live_vals[r.name] = c.read_register(r)
             self._rebuild_table()
             self.session.statusMessage.emit(f"已读取全部 {len(KPCD_REGISTERS)} 个 KPCD 寄存器")
         except Exception as exc:
@@ -190,9 +191,10 @@ class RegmapTab(QWidget):
             return
         c = self.session.client
         try:
-            for r in KPCD_REGISTERS:
-                self._live_vals[r.name] = c.read_register(r, read_default=False)
-                self._dft_vals[r.name] = c.read_register(r, read_default=True)
+            with self.session.suspend_polling():
+                for r in KPCD_REGISTERS:
+                    self._live_vals[r.name] = c.read_register(r, read_default=False)
+                    self._dft_vals[r.name] = c.read_register(r, read_default=True)
             self._rebuild_table()
             diff_cnt = sum(
                 1

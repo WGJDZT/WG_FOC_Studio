@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+import time
+
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -11,6 +13,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QSlider,
     QTextEdit,
@@ -18,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from wg_foc_studio.analysis import SIGNAL_WAVEFORMS, SignalGenConfig, eval_signal_sample
 from wg_foc_studio.protocol import (
     COUNTS_PER_REV,
     KPCD_STATE_CURRENT,
@@ -29,6 +33,7 @@ from wg_foc_studio.protocol import (
     KPCD_STATE_TP_PROFILE,
     RAD_TO_COUNTS,
     TelemetrySnapshot,
+    decode_drv8323_status,
     decode_kpcd_status_flags,
 )
 from wg_foc_studio.ui.session_controller import StudioSession
@@ -54,15 +59,22 @@ def _make_kpi_card(title: str, init_val: str = "--", accent: str = "#38BDF8") ->
 
 
 class DashboardTab(QWidget):
-    """面向现场操作与快速验证的主控仪表盘。"""
+    """面向现场操作与研发激励验证的主控仪表盘（含实时扫频激励与 DRV8323RS 位级诊断）。"""
 
     def __init__(self, session: StudioSession, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.session = session
         self._last_tel: TelemetrySnapshot | None = None
+        self._had_active_fault = False
+        self._sig_t0 = 0.0
+        self._sig_timer = QTimer(self)
+        self._sig_timer.setInterval(25)  # 40 Hz 平滑闭环激励下发
+        self._sig_timer.timeout.connect(self._on_siggen_tick)
+
         self._build_ui()
         self.session.telemetryUpdated.connect(self.on_telemetry)
         self.session.connectedChanged.connect(self._on_conn_changed)
+        self.session.emergencyStopTriggered.connect(self.stop_signal_generator)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -168,10 +180,62 @@ class DashboardTab(QWidget):
         aux_row.addWidget(self.btn_save_flash)
         ctrl_lay.addLayout(aux_row)
 
+        # ---- 实时闭环激励与扫频信号发生器（研发调参 & 谐振扫频利器） ----
+        sig_box = QGroupBox("实时闭环信号 && 扫频激励发生器（搭配示波器 FFT 快速定位带宽与机械谐振）")
+        sg_lay = QVBoxLayout(sig_box)
+        sg_r1 = QHBoxLayout()
+        sg_r1.addWidget(QLabel("波形:"))
+        self.sig_wave_combo = QComboBox()
+        for code, label in SIGNAL_WAVEFORMS:
+            self.sig_wave_combo.addItem(label, code)
+        sg_r1.addWidget(self.sig_wave_combo)
+
+        sg_r1.addWidget(QLabel("幅值:"))
+        self.sig_amp_spin = QDoubleSpinBox()
+        self.sig_amp_spin.setRange(0.0, 100.0)
+        self.sig_amp_spin.setDecimals(2)
+        self.sig_amp_spin.setValue(8.0)
+        sg_r1.addWidget(self.sig_amp_spin)
+
+        sg_r1.addWidget(QLabel("偏置:"))
+        self.sig_off_spin = QDoubleSpinBox()
+        self.sig_off_spin.setRange(-100.0, 100.0)
+        self.sig_off_spin.setDecimals(2)
+        self.sig_off_spin.setValue(0.0)
+        sg_r1.addWidget(self.sig_off_spin)
+        sg_lay.addLayout(sg_r1)
+
+        sg_r2 = QHBoxLayout()
+        sg_r2.addWidget(QLabel("起始频率 (Hz):"))
+        self.sig_f0_spin = QDoubleSpinBox()
+        self.sig_f0_spin.setRange(0.05, 50.0)
+        self.sig_f0_spin.setDecimals(2)
+        self.sig_f0_spin.setValue(1.0)
+        sg_r2.addWidget(self.sig_f0_spin)
+
+        sg_r2.addWidget(QLabel("扫频终止 (Hz):"))
+        self.sig_f1_spin = QDoubleSpinBox()
+        self.sig_f1_spin.setRange(0.1, 100.0)
+        self.sig_f1_spin.setDecimals(1)
+        self.sig_f1_spin.setValue(20.0)
+        sg_r2.addWidget(self.sig_f1_spin)
+
+        self.btn_sig_run = QPushButton("▶ 启动激励")
+        self.btn_sig_run.setObjectName("primaryBtn")
+        self.btn_sig_run.setCheckable(True)
+        self.btn_sig_run.toggled.connect(self._toggle_signal_generator)
+        sg_r2.addWidget(self.btn_sig_run)
+        sg_lay.addLayout(sg_r2)
+
+        self.lbl_sig_status = QLabel("激励器待机（选择速度/电流/位置模式后启动，按 Esc 急停将立即中止）。")
+        self.lbl_sig_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        sg_lay.addWidget(self.lbl_sig_status)
+
+        ctrl_lay.addWidget(sig_box)
         ctrl_lay.addStretch(1)
         body.addWidget(ctrl_box, 3)
 
-        # 右栏：实时安全监控与仿真故障注入
+        # 右栏：实时安全监控、DRV8323RS 解码与仿真故障注入
         fault_box = QGroupBox("安全状态监控与故障诊断")
         fault_lay = QVBoxLayout(fault_box)
 
@@ -183,7 +247,7 @@ class DashboardTab(QWidget):
 
         self.fault_detail = QTextEdit()
         self.fault_detail.setReadOnly(True)
-        self.fault_detail.setPlaceholderText("发生保护停机时，此处自动解析故障位并给出对应排障建议...")
+        self.fault_detail.setPlaceholderText("发生保护停机或执行 DRV8323RS 寄存器解码时，此处显示逐位中文排障指引...")
         fault_lay.addWidget(self.fault_detail, 1)
 
         flt_btn_row = QHBoxLayout()
@@ -192,6 +256,23 @@ class DashboardTab(QWidget):
         self.btn_clear_fault.clicked.connect(self._on_clear_fault)
         flt_btn_row.addWidget(self.btn_clear_fault)
         fault_lay.addLayout(flt_btn_row)
+
+        # TI DRV8323RS 预驱 SPI 0x00 / 0x01 位级诊断条
+        drv_box = QGroupBox("DRV8323RS 预驱故障寄存器解码器 (0x00 Fault1 / 0x01 VGS2)")
+        drv_lay = QHBoxLayout(drv_box)
+        drv_lay.addWidget(QLabel("0x00:"))
+        self.drv_r0_edit = QLineEdit("0x0601")
+        self.drv_r0_edit.setMaximumWidth(78)
+        drv_lay.addWidget(self.drv_r0_edit)
+        drv_lay.addWidget(QLabel("0x01:"))
+        self.drv_r1_edit = QLineEdit("0x0040")
+        self.drv_r1_edit.setMaximumWidth(78)
+        drv_lay.addWidget(self.drv_r1_edit)
+        btn_drv_dec = QPushButton("位级解码")
+        btn_drv_dec.setObjectName("primaryBtn")
+        btn_drv_dec.clicked.connect(self.decode_drv8323_inputs)
+        drv_lay.addWidget(btn_drv_dec)
+        fault_lay.addWidget(drv_box)
 
         # 离线仿真专属故障注入区（演示 64 帧故障黑匣子自动捕获回放）
         self.sim_inject_box = QGroupBox("虚拟仿真实验室：一键故障注入（自动触发 64 帧黑匣子回放）")
@@ -267,36 +348,102 @@ class DashboardTab(QWidget):
             self.session.errorOccurred.emit(f"模式切换失败: {exc}")
 
     def _set_idle(self) -> None:
+        self.stop_signal_generator()
         self.mode_combo.setCurrentIndex(0)
         self._apply_mode()
 
+    def _toggle_signal_generator(self, enabled: bool) -> None:
+        if enabled:
+            if not self.session.is_connected:
+                self.btn_sig_run.blockSignals(True)
+                self.btn_sig_run.setChecked(False)
+                self.btn_sig_run.blockSignals(False)
+                self.session.errorOccurred.emit("请先连接驱动板或虚拟仿真后端再启动实时激励。")
+                return
+            code = int(self.mode_combo.currentData() or 0)
+            if code == 0:
+                # 若当前为 IDLE，自动切入速度闭环方便立即体验
+                self.mode_combo.setCurrentIndex(3)
+                self._apply_mode()
+            self._sig_t0 = time.monotonic()
+            self._sig_timer.start()
+            self.btn_sig_run.setText("⏹ 停止激励")
+            self.btn_sig_run.setObjectName("warnBtn")
+        else:
+            self._sig_timer.stop()
+            self.btn_sig_run.setText("▶ 启动激励")
+            self.btn_sig_run.setObjectName("primaryBtn")
+            self.lbl_sig_status.setText("激励器已停止。")
+        self.btn_sig_run.style().unpolish(self.btn_sig_run)
+        self.btn_sig_run.style().polish(self.btn_sig_run)
+
+    def stop_signal_generator(self) -> None:
+        if self._sig_timer.isActive() or self.btn_sig_run.isChecked():
+            self.btn_sig_run.setChecked(False)
+
+    def _on_siggen_tick(self) -> None:
+        if not self.session.is_connected or self.session.client is None:
+            self.stop_signal_generator()
+            return
+        cfg = SignalGenConfig(
+            waveform=str(self.sig_wave_combo.currentData() or "sine"),
+            amplitude=self.sig_amp_spin.value(),
+            offset=self.sig_off_spin.value(),
+            freq_hz=self.sig_f0_spin.value(),
+            chirp_end_hz=self.sig_f1_spin.value(),
+            chirp_duration_s=6.0,
+            clamp_abs=abs(self.target_spin.maximum()),
+        )
+        val, inst_f = eval_signal_sample(cfg, time.monotonic() - self._sig_t0)
+        self.target_spin.blockSignals(True)
+        self.target_spin.setValue(val)
+        self.target_spin.blockSignals(False)
+        self._send_target_value(val, silent=True)
+        self.lbl_sig_status.setText(f"实时激励中：{cfg.waveform} | f={inst_f:.2f} Hz | 给定={val:+.3f}")
+
+    def decode_drv8323_inputs(self) -> None:
+        """解码输入框中的 TI DRV8323RS SPI 0x00 / 0x01 故障状态字并展示逐位中文排障指引。"""
+        try:
+            r0 = int(self.drv_r0_edit.text().strip() or "0", 0)
+            r1 = int(self.drv_r1_edit.text().strip() or "0", 0)
+        except ValueError as exc:
+            self.session.errorOccurred.emit(f"DRV8323RS 寄存器十六进制格式无效: {exc}")
+            return
+        diag = decode_drv8323_status(r0, r1)
+        self.fault_detail.setPlainText(diag.format_report_zh())
+        self.session.statusMessage.emit(f"已完成 DRV8323RS 故障寄存器解码 (0x00=0x{r0 & 0x7FF:03X}, 0x01=0x{r1 & 0x7FF:03X})")
+
     def _send_target(self) -> None:
+        self._send_target_value(self.target_spin.value(), silent=False)
+
+    def _send_target_value(self, val: float, *, silent: bool = False) -> None:
         if not self.session.is_connected or self.session.client is None:
             return
         client = self.session.client
         code = int(self.mode_combo.currentData() or 0)
-        val = self.target_spin.value()
         try:
             if code == KPCD_STATE_OPENLOOP_V:
                 vbus = self._last_tel.vbus_v if (self._last_tel and self._last_tel.vbus_v > 1.0) else 24.0
                 vq_cnt = int(round((val / vbus) * 32768.0))
-                client.write_register("tgt_vq", max(-32768, min(32767, vq_cnt)))
+                client.write_register("tgt_vq", max(-32768, min(32767, vq_cnt)), no_reply=silent)
             elif code == KPCD_STATE_CURRENT:
                 iq_cnt = int(round(val / client.cur_scale))
-                client.write_register("tgt_iq", max(-32768, min(32767, iq_cnt)))
+                client.write_register("tgt_iq", max(-32768, min(32767, iq_cnt)), no_reply=silent)
             elif code == KPCD_STATE_SPEED:
-                client.write_register("tgt_speed", int(round(val * RAD_TO_COUNTS)))
+                client.write_register("tgt_speed", int(round(val * RAD_TO_COUNTS)), no_reply=silent)
             elif code == KPCD_STATE_POSITION:
-                client.write_register("tgt_pos", int(round(val * COUNTS_PER_REV)))
+                client.write_register("tgt_pos", int(round(val * COUNTS_PER_REV)), no_reply=silent)
             elif code == KPCD_STATE_TP_PROFILE:
-                client.write_register("tp_pos", int(round(val * COUNTS_PER_REV)))
+                client.write_register("tp_pos", int(round(val * COUNTS_PER_REV)), no_reply=silent)
             elif code == KPCD_STATE_IMPEDANCE:
-                client.write_register("tgt_pos", int(round(val * COUNTS_PER_REV)))
+                client.write_register("tgt_pos", int(round(val * COUNTS_PER_REV)), no_reply=silent)
                 ff_cnt = int(round(self.iq_ff_spin.value() / client.cur_scale))
-                client.write_register("tgt_iq_ff", max(-32768, min(32767, ff_cnt)))
-            self.session.statusMessage.emit(f"已下发目标值: {val:.3f}")
+                client.write_register("tgt_iq_ff", max(-32768, min(32767, ff_cnt)), no_reply=silent)
+            if not silent:
+                self.session.statusMessage.emit(f"已下发目标值: {val:.3f}")
         except Exception as exc:
-            self.session.errorOccurred.emit(f"目标值下发失败: {exc}")
+            if not silent:
+                self.session.errorOccurred.emit(f"目标值下发失败: {exc}")
 
     def _on_set_zero(self) -> None:
         if self.session.client is None:
@@ -353,6 +500,7 @@ class DashboardTab(QWidget):
 
         errors, warns = decode_kpcd_status_flags(tel.error_flag, tel.error_flag2, tel.warn_flag)
         if errors:
+            self._had_active_fault = True
             self.lbl_fault_banner.setText(f"⚠ 保护触发：{'; '.join(errors)}")
             self.lbl_fault_banner.setStyleSheet(
                 "background-color: #7F1D1D; color: #FECACA; padding: 8px; border-radius: 6px; font-weight: 700;"
@@ -360,7 +508,7 @@ class DashboardTab(QWidget):
             self.fault_detail.setPlainText(
                 f"error_flag=0x{tel.error_flag:02X}, error_flag2=0x{tel.error_flag2:02X}, warn_flag=0x{tel.warn_flag:02X}\n"
                 + "\n".join(f"• {e}" for e in errors)
-                + "\n\n建议：请先切换至【故障黑匣子】页签查看事故前后 64 帧电流/母线录波，排查后再点击清除故障。"
+                + "\n\n建议：请先切换至【故障黑匣子】页签查看事故前后 64 帧电流/母线录波，或用上方 DRV8323RS 解码器定位桥臂。"
             )
         elif warns:
             self.lbl_fault_banner.setText(f"▲ 系统预警：{'; '.join(warns)}")
@@ -372,5 +520,6 @@ class DashboardTab(QWidget):
             self.lbl_fault_banner.setStyleSheet(
                 "background-color: #14532D; color: #BBF7D0; padding: 8px; border-radius: 6px; font-weight: 700;"
             )
-            if self.fault_detail.toPlainText():
+            if self._had_active_fault:
+                self._had_active_fault = False
                 self.fault_detail.clear()

@@ -1,14 +1,17 @@
-"""WG_FOC Studio 主窗口：顶部连接与安全急停栏、双视角切换（使用者/开发者）与 9 大核心调试页签。"""
+"""WG_FOC Studio 主窗口：双通道连接、多轴节点快切、链路健康状态栏、偏好持久化与 9 大调试页签。"""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -21,9 +24,10 @@ from PySide6.QtWidgets import (
 )
 
 from wg_foc_studio import __version__
+from wg_foc_studio.config import StudioSettings, load_studio_settings, save_studio_settings
 from wg_foc_studio.protocol import BlackboxCapture
-from wg_foc_studio.transport import list_serial_ports
-from wg_foc_studio.ui.session_controller import StudioSession
+from wg_foc_studio.transport import DiscoveredDevice, list_serial_ports
+from wg_foc_studio.ui.session_controller import SessionLinkHealth, StudioSession
 from wg_foc_studio.ui.widgets.blackbox_tab import BlackboxTab
 from wg_foc_studio.ui.widgets.calib_tab import CalibTab
 from wg_foc_studio.ui.widgets.can_mit_tab import CanMitTab
@@ -38,11 +42,20 @@ from wg_foc_studio.ui.widgets.tuning_tab import TuningTab
 class MainWindow(QMainWindow):
     """WG_FOC Studio 顶层主窗口。"""
 
-    def __init__(self, *, auto_sim: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        auto_sim: bool = False,
+        settings_path: Path | None = None,
+        macros_dir: Path | None = None,
+    ) -> None:
         super().__init__()
         self.setWindowTitle(f"WG_FOC Studio v{__version__} — 永磁同步电机全栈调试与协议分析平台")
         self.resize(1420, 880)
 
+        self._settings_path = settings_path
+        self._macros_dir = macros_dir
+        self._discovered_nodes: list[DiscoveredDevice] = []
         self.session = StudioSession(self)
         self._dev_tabs: list[tuple[QWidget, str]] = []
 
@@ -51,11 +64,12 @@ class MainWindow(QMainWindow):
         self._build_statusbar()
         self._wire_signals()
 
-        # 全局 Esc 快捷键一键急停（任何页签下立即发 state=0）
+        # 全局 Esc 快捷键一键急停（中止激励/测试宏 + 单播与 0xFF 广播封波）
         self._estop_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self._estop_shortcut.activated.connect(self.session.emergency_stop)
 
         self.refresh_ports()
+        self._restore_user_settings()
         if auto_sim:
             self.conn_mode_combo.setCurrentIndex(0)
             self._toggle_connect()
@@ -74,8 +88,8 @@ class MainWindow(QMainWindow):
 
         tb.addWidget(QLabel("主口:"))
         self.port_combo = QComboBox()
-        self.port_combo.setMinimumWidth(110)
-        self.port_combo.setMaximumWidth(145)
+        self.port_combo.setMinimumWidth(105)
+        self.port_combo.setMaximumWidth(140)
         tb.addWidget(self.port_combo)
 
         self.baud_combo = QComboBox()
@@ -86,8 +100,8 @@ class MainWindow(QMainWindow):
 
         tb.addWidget(QLabel("DBG_TX:"))
         self.scope_port_combo = QComboBox()
-        self.scope_port_combo.setMinimumWidth(95)
-        self.scope_port_combo.setMaximumWidth(130)
+        self.scope_port_combo.setMinimumWidth(90)
+        self.scope_port_combo.setMaximumWidth(125)
         tb.addWidget(self.scope_port_combo)
 
         btn_ref = QPushButton("刷新")
@@ -100,7 +114,7 @@ class MainWindow(QMainWindow):
         self.mac_spin.setValue(0xFE)
         self.mac_spin.setDisplayIntegerBase(16)
         self.mac_spin.setPrefix("0x")
-        self.mac_spin.valueChanged.connect(self.session.set_target_mac)
+        self.mac_spin.valueChanged.connect(self._on_mac_changed)
         tb.addWidget(self.mac_spin)
 
         self.btn_connect = QPushButton("连接设备")
@@ -109,8 +123,16 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.btn_connect)
 
         self.btn_scan = QPushButton("扫描总线")
-        self.btn_scan.clicked.connect(self._on_scan_bus)
+        self.btn_scan.clicked.connect(lambda _=False: self._on_scan_bus(show_dialog=True))
         tb.addWidget(self.btn_scan)
+
+        # 多轴节点快捷切换菜单按钮（扫描到多节点时高亮可用）
+        self.btn_nodes = QPushButton("节点 ▾")
+        self.btn_nodes.setToolTip("查看或一键切换 RS-485/CDBUS 总线上已扫描发现的电机节点")
+        self.nodes_menu = QMenu(self)
+        self.btn_nodes.setMenu(self.nodes_menu)
+        self._rebuild_nodes_menu()
+        tb.addWidget(self.btn_nodes)
 
         tb.addSeparator()
         tb.addWidget(QLabel("视角:"))
@@ -127,7 +149,7 @@ class MainWindow(QMainWindow):
 
         self.btn_estop = QPushButton("急停 E-STOP (Esc)")
         self.btn_estop.setObjectName("estopBtn")
-        self.btn_estop.clicked.connect(self.session.emergency_stop)
+        self.btn_estop.clicked.connect(lambda _=False: self.session.emergency_stop())
         tb.addWidget(self.btn_estop)
 
         self._on_conn_mode_changed()
@@ -146,7 +168,7 @@ class MainWindow(QMainWindow):
         self.regmap_tab = RegmapTab(self.session)
         self.can_mit_tab = CanMitTab()
         self.iap_tab = IapTab(self.session)
-        self.inspector_tab = InspectorTab(self.session)
+        self.inspector_tab = InspectorTab(self.session, macros_dir=self._macros_dir)
 
         # 使用者核心 5 页签（常驻；Qt 标题中 && 用于显示字面 & 避免助记符下划线）
         self.tabs.addTab(self.dashboard_tab, "总控仪表盘")
@@ -171,6 +193,11 @@ class MainWindow(QMainWindow):
     def _build_statusbar(self) -> None:
         sb = QStatusBar(self)
         self.setStatusBar(sb)
+
+        self.lbl_link_health = QLabel("链路: 待机")
+        self.lbl_link_health.setStyleSheet("color: #94A3B8; padding-right: 14px;")
+        sb.addPermanentWidget(self.lbl_link_health)
+
         self.lbl_conn_badge = QLabel("● 未连接")
         self.lbl_conn_badge.setStyleSheet("color: #94A3B8; font-weight: 700; padding-right: 12px;")
         sb.addPermanentWidget(self.lbl_conn_badge)
@@ -178,15 +205,68 @@ class MainWindow(QMainWindow):
 
     def _wire_signals(self) -> None:
         self.session.connectedChanged.connect(self._on_connected_changed)
+        self.session.linkHealthUpdated.connect(self._on_link_health_updated)
         self.session.statusMessage.connect(lambda m: self.statusBar().showMessage(m, 8000))
         self.session.errorOccurred.connect(self._on_error)
         self.session.blackboxCaptured.connect(self._on_blackbox_captured)
+        self.scope_tab.applyNotchFrequencyRequested.connect(self._on_apply_notch_from_scope)
+
+    def _restore_user_settings(self) -> None:
+        cfg = load_studio_settings(self._settings_path)
+        idx_mode = self.conn_mode_combo.findData(cfg.conn_mode)
+        if idx_mode >= 0:
+            self.conn_mode_combo.setCurrentIndex(idx_mode)
+        idx_baud = self.baud_combo.findData(cfg.baudrate)
+        if idx_baud >= 0:
+            self.baud_combo.setCurrentIndex(idx_baud)
+        if cfg.main_port:
+            idx_p = self.port_combo.findData(cfg.main_port)
+            if idx_p >= 0:
+                self.port_combo.setCurrentIndex(idx_p)
+        if cfg.scope_port:
+            idx_sp = self.scope_port_combo.findData(cfg.scope_port)
+            if idx_sp >= 0:
+                self.scope_port_combo.setCurrentIndex(idx_sp)
+        self.mac_spin.setValue(cfg.target_mac)
+        idx_view = self.view_combo.findData(cfg.view_mode)
+        if idx_view >= 0:
+            self.view_combo.setCurrentIndex(idx_view)
+        self.session.set_poll_interval_ms(cfg.poll_interval_ms)
+        if 0 <= cfg.ctrl_path_idx < self.tuning_tab.path_combo.count():
+            self.tuning_tab.path_combo.setCurrentIndex(cfg.ctrl_path_idx)
+        idx_win = self.scope_tab.win_combo.findData(cfg.scope_window_s)
+        if idx_win >= 0:
+            self.scope_tab.win_combo.setCurrentIndex(idx_win)
+
+    def save_user_settings(self) -> None:
+        """将当前端口、波特率、MAC、视角与示波器窗口偏好落盘至 JSON。"""
+        cfg = StudioSettings(
+            conn_mode=str(self.conn_mode_combo.currentData() or "sim"),
+            main_port=str(self.port_combo.currentData() or ""),
+            baudrate=int(self.baud_combo.currentData() or 1_000_000),
+            scope_port=str(self.scope_port_combo.currentData() or ""),
+            target_mac=int(self.mac_spin.value()) & 0xFF,
+            view_mode=str(self.view_combo.currentData() or "dev"),
+            poll_interval_ms=self.session.poll_interval_ms,
+            ctrl_path_idx=self.tuning_tab.path_combo.currentIndex(),
+            scope_window_s=float(self.scope_tab.win_combo.currentData() or 5.0),
+        )
+        try:
+            save_studio_settings(cfg, self._settings_path)
+        except Exception:
+            pass
 
     def _on_conn_mode_changed(self) -> None:
         is_serial = self.conn_mode_combo.currentData() == "serial"
         self.port_combo.setEnabled(is_serial)
         self.baud_combo.setEnabled(is_serial)
         self.scope_port_combo.setEnabled(is_serial)
+
+    def _on_mac_changed(self, mac: int) -> None:
+        self.session.set_target_mac(mac)
+        if self.session.is_connected:
+            tag = "[仿真]" if self.session.is_simulated else "[实机]"
+            self.lbl_conn_badge.setText(f"● 已连接 {tag} 0x{mac:02X}")
 
     def refresh_ports(self) -> None:
         ports = list_serial_ports()
@@ -212,7 +292,7 @@ class MainWindow(QMainWindow):
             else:
                 port = str(self.port_combo.currentData() or "")
                 if not port:
-                    self._on_error("未检测到可用串口，请插入 USB-RS485/串口模块后点击【刷新端口】，或切换至【虚拟 CDFOC 仿真】。")
+                    self._on_error("未检测到可用串口，请插入 USB-RS485/串口模块后点击【刷新】，或切换至【虚拟 CDFOC 仿真】。")
                     return
                 baud = int(self.baud_combo.currentData() or 1000000)
                 sport = str(self.scope_port_combo.currentData() or "")
@@ -224,8 +304,12 @@ class MainWindow(QMainWindow):
         if connected:
             self.btn_connect.setText("断开连接")
             self.btn_connect.setObjectName("warnBtn")
-            self.lbl_conn_badge.setText(f"● 已连接 {'[仿真]' if self.session.is_simulated else '[实机]'} 0x{self.mac_spin.value():02X}")
+            self.lbl_conn_badge.setText(
+                f"● 已连接 {'[仿真]' if self.session.is_simulated else '[实机]'} 0x{self.mac_spin.value():02X}"
+            )
             self.lbl_conn_badge.setStyleSheet("color: #4ADE80; font-weight: 700; padding-right: 12px;")
+            self._discovered_nodes = [DiscoveredDevice(mac=self.mac_spin.value(), info=info)]
+            self._rebuild_nodes_menu()
             # 连接成功后自动同步一次调参页参数
             self.tuning_tab.read_all_from_device()
         else:
@@ -233,22 +317,69 @@ class MainWindow(QMainWindow):
             self.btn_connect.setObjectName("primaryBtn")
             self.lbl_conn_badge.setText("● 未连接")
             self.lbl_conn_badge.setStyleSheet("color: #94A3B8; font-weight: 700; padding-right: 12px;")
+            self.lbl_link_health.setText("链路: 待机")
+            self.lbl_link_health.setStyleSheet("color: #94A3B8; padding-right: 14px;")
         self.btn_connect.style().unpolish(self.btn_connect)
         self.btn_connect.style().polish(self.btn_connect)
-        del info
 
-    def _on_scan_bus(self) -> None:
+    def _on_link_health_updated(self, health: SessionLinkHealth) -> None:
+        st = health.stats
+        err_total = st.timeout_count + st.crc_errors
+        self.lbl_link_health.setText(
+            f"RTT: {st.avg_rtt_ms:.1f} ms | 轮询: {health.poll_hz:.1f} Hz | "
+            f"VOFA+: {health.vofa_hz:.0f} Hz | 误码/超时: {err_total}"
+        )
+        color = "#F59E0B" if err_total > 0 else "#93C5FD"
+        self.lbl_link_health.setStyleSheet(f"color: {color}; font-weight: 600; padding-right: 14px;")
+
+    def _rebuild_nodes_menu(self) -> None:
+        self.nodes_menu.clear()
+        if not self._discovered_nodes:
+            act = QAction("(点击【扫描总线】发现节点)", self)
+            act.setEnabled(False)
+            self.nodes_menu.addAction(act)
+            self.btn_nodes.setText("节点 ▾")
+            return
+        self.btn_nodes.setText(f"节点({len(self._discovered_nodes)}) ▾")
+        for dev in self._discovered_nodes:
+            short_info = dev.info[:44] + ("…" if len(dev.info) > 44 else "")
+            act = QAction(f"MAC 0x{dev.mac:02X} — {short_info}", self)
+            act.triggered.connect(lambda _=False, m=dev.mac: self._select_bus_node(m))
+            self.nodes_menu.addAction(act)
+
+    def _select_bus_node(self, mac: int) -> None:
+        self.mac_spin.setValue(mac)
+        if self.session.is_connected and self.session.client is not None:
+            try:
+                info = self.session.client.query_info(mac=mac)
+                self.session.client.refresh_cur_scale()
+                self.tuning_tab.read_all_from_device()
+                self.statusBar().showMessage(f"已切换至总线节点 0x{mac:02X} | {info}", 6000)
+            except Exception as exc:
+                self._on_error(f"切换节点 0x{mac:02X} 失败: {exc}")
+
+    def _on_scan_bus(self, *, show_dialog: bool = True) -> list[DiscoveredDevice]:
         if not self.session.is_connected:
             self._on_error("请先连接串口或虚拟仿真后端再扫描总线节点。")
-            return
+            return []
         devices = self.session.scan_bus()
+        self._discovered_nodes = devices
+        self._rebuild_nodes_menu()
         if not devices:
             self.statusBar().showMessage("总线扫描完成：未发现应答节点。", 5000)
-            return
+            return []
         summary = "\n".join(f"• MAC 0x{d.mac:02X}: {d.info}" for d in devices)
         self.mac_spin.setValue(devices[0].mac)
         self.statusBar().showMessage(f"扫描发现 {len(devices)} 个 WG_FOC 节点，已选中 0x{devices[0].mac:02X}", 6000)
-        QMessageBox.information(self, "KPCD 总线扫描结果", f"共发现 {len(devices)} 个节点：\n\n{summary}")
+        if show_dialog:
+            QMessageBox.information(self, "KPCD 总线扫描结果", f"共发现 {len(devices)} 个节点：\n\n{summary}")
+        return devices
+
+    def _on_apply_notch_from_scope(self, freq_hz: float) -> None:
+        idx = self.tabs.indexOf(self.tuning_tab)
+        if idx != -1:
+            self.tabs.setCurrentIndex(idx)
+        self.tuning_tab.apply_notch_frequency(freq_hz)
 
     def _on_view_mode_changed(self) -> None:
         is_dev = self.view_combo.currentData() == "dev"
@@ -262,7 +393,7 @@ class MainWindow(QMainWindow):
     def _on_blackbox_captured(self, cap: BlackboxCapture) -> None:
         idx = self.tabs.indexOf(self.blackbox_tab)
         if idx != -1:
-            self.tabs.setTabText(idx, f"🔥 故障黑匣子 ({len(cap.frames)}帧)")
+            self.tabs.setTabText(idx, f"🔥 故障黑匣子 ({self.blackbox_tab.history_count}次)")
         self.statusBar().showMessage(
             f"🔥 已自动捕获 {len(cap.frames)} 帧故障黑匣子录波！点击【故障黑匣子】页签查看事故回放。",
             10000,
@@ -272,6 +403,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"❌ {msg}", 8000)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.save_user_settings()
+        self.dashboard_tab.stop_signal_generator()
         if self.session.is_connected:
             try:
                 self.session.emergency_stop()

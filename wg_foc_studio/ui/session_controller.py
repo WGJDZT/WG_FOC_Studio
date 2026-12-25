@@ -1,11 +1,14 @@
-"""Qt 会话控制器：桥接主控制口（KPCD Rev4.4）与独立高速诊断口（VOFA+ / 64 帧黑匣子）。"""
+"""Qt 会话控制器：非阻塞后台双线程架构（主口 KPCD 遥测/链路诊断 + 独立副口 VOFA+/黑匣子）。"""
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
+from collections.abc import Iterator
+from dataclasses import dataclass
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Signal
 
 from wg_foc_studio.protocol import (
     BlackboxCapture,
@@ -17,16 +20,27 @@ from wg_foc_studio.transport import (
     AbstractByteTransport,
     DiscoveredDevice,
     KpcdClient,
+    LinkStats,
     SerialByteTransport,
     VirtualCdfocTransport,
 )
 
 
-class StudioSession(QObject):
-    """全局设备连接与双通道数据分发中枢。
+@dataclass(frozen=True)
+class SessionLinkHealth:
+    """面向状态栏与诊断仪表的聚合链路健康度快照。"""
 
-    - 主口（KPCD Rev4.4）：支持虚拟 CDFOC 仿真或真实串口/RS-485，定时采集遥测并响应读写请求；
-    - 副口（PB10 DBG_TX）：后台独立线程高速接收 VOFA+ JustFloat 浮点流与穿插的 `BB,...` 64 帧黑匣子 CSV。
+    stats: LinkStats
+    poll_hz: float
+    vofa_hz: float
+
+
+class StudioSession(QObject):
+    """全局设备连接与双通道非阻塞数据分发中枢。
+
+    - 主口（KPCD Rev4.4）：独立后台轮询线程以可配频率读取合并遥测，永不阻塞 Qt 主线程
+      （即使实机 RS-485 断线或拔出 USB，界面与急停按钮依旧毫秒级响应）；
+    - 副口（PB10 DBG_TX）：独立后台线程高速解码 VOFA+ JustFloat 浮点流与穿插的 64 帧黑匣子 CSV。
     """
 
     connectedChanged = Signal(bool, str)
@@ -35,6 +49,8 @@ class StudioSession(QObject):
     blackboxCaptured = Signal(object)  # BlackboxCapture
     packetLogged = Signal(object)  # PacketEvent
     debugTextReceived = Signal(str)
+    linkHealthUpdated = Signal(object)  # SessionLinkHealth
+    emergencyStopTriggered = Signal()
     statusMessage = Signal(str)
     errorOccurred = Signal(str)
 
@@ -46,16 +62,22 @@ class StudioSession(QObject):
         self.virtual_sim: VirtualCdfocTransport | None = None
         self.device_info: str = ""
 
-        self._poll_timer = QTimer(self)
-        self._poll_timer.setInterval(40)  # 默认 25 Hz 主遥测刷新
-        self._poll_timer.timeout.connect(self._on_poll_tick)
+        # 主口后台非阻塞遥测线程状态
+        self._poll_interval_s = 0.04  # 默认 25 Hz
+        self._poll_stop = threading.Event()
+        self._poll_pause_lock = threading.Lock()
+        self._poll_pause_depth = 0
+        self._poll_thread: threading.Thread | None = None
+        self._poll_error_streak = 0
+        self._poll_ok_count = 0
 
+        # 副口后台 DBG_TX 线程状态
         self._scope_stop = threading.Event()
         self._scope_thread: threading.Thread | None = None
         self._demux = VofaJustFloatDemuxer()
         self._bb_collector = BlackboxStreamCollector()
         self._bb_last_line_t = 0.0
-        self._poll_error_streak = 0
+        self._vofa_pkt_count = 0
 
     @property
     def is_connected(self) -> bool:
@@ -64,6 +86,10 @@ class StudioSession(QObject):
     @property
     def is_simulated(self) -> bool:
         return self.virtual_sim is not None and self.is_connected
+
+    @property
+    def poll_interval_ms(self) -> int:
+        return int(round(self._poll_interval_s * 1000.0))
 
     def connect_virtual(self, mac: int = 0xFE, ctrl_path: str = "CASCADE_PID") -> None:
         """一键连接内置高保真虚拟 CDFOC v4.3.1 + PMSM 仿真驱动板（自动绑定虚拟 DBG_TX）。"""
@@ -117,10 +143,10 @@ class StudioSession(QObject):
             self.device_info = "(未收到端口 0x01 握手，已保持链路打开)"
             self.statusMessage.emit(f"已打开 {self.transport.name}，但握手超时：{exc}")
         self.connectedChanged.emit(True, self.device_info)
-        self._poll_timer.start()
+        self._start_poller()
 
     def disconnect(self) -> None:
-        self._poll_timer.stop()
+        self._stop_poller()
         self._stop_scope_reader()
         if self.transport is not None:
             try:
@@ -135,43 +161,111 @@ class StudioSession(QObject):
         self.statusMessage.emit("已断开设备连接")
 
     def set_poll_interval_ms(self, ms: int) -> None:
-        self._poll_timer.setInterval(max(15, min(1000, int(ms))))
+        self._poll_interval_s = max(0.015, min(1.0, float(ms) / 1000.0))
 
     def set_target_mac(self, mac: int) -> None:
         if self.client is not None:
             self.client.target_mac = mac & 0xFF
 
+    @contextlib.contextmanager
+    def suspend_polling(self) -> Iterator[None]:
+        """临时挂起主口遥测轮询（用于 IAP 烧录、总线广播扫描、批量读全量寄存器，可嵌套）。"""
+        with self._poll_pause_lock:
+            self._poll_pause_depth += 1
+        try:
+            yield
+        finally:
+            with self._poll_pause_lock:
+                self._poll_pause_depth = max(0, self._poll_pause_depth - 1)
+
+    def _is_polling_paused(self) -> bool:
+        with self._poll_pause_lock:
+            return self._poll_pause_depth > 0
+
     def scan_bus(self) -> list[DiscoveredDevice]:
         if not self.is_connected or self.client is None:
             return []
-        was_running = self._poll_timer.isActive()
-        self._poll_timer.stop()
-        try:
+        with self.suspend_polling():
             return self.client.scan_devices()
-        finally:
-            if was_running:
-                self._poll_timer.start()
 
-    def emergency_stop(self) -> None:
+    def emergency_stop(self, *, broadcast_all: bool = True) -> None:
+        """全局紧急停机：先中止所有激励源/测试宏，再下发单播+广播 0xFF state=0 悬空封波。"""
+        self.emergencyStopTriggered.emit()
         if not self.is_connected or self.client is None:
             return
         try:
-            self.client.emergency_stop()
-            self.statusMessage.emit("🛑 已下发全局急停 (state=0 IDLE)！")
+            self.client.emergency_stop(broadcast_all=broadcast_all)
+            scope_txt = "单播 + 广播 0xFF 全轴" if broadcast_all else "单播目标节点"
+            self.statusMessage.emit(f"已下发全局急停 ({scope_txt} state=0 IDLE)！")
         except Exception as exc:
             self.errorOccurred.emit(f"急停发送异常: {exc}")
 
-    def _on_poll_tick(self) -> None:
-        if not self.is_connected or self.client is None:
-            return
-        try:
-            snap: TelemetrySnapshot = self.client.read_telemetry()
-            self._poll_error_streak = 0
-            self.telemetryUpdated.emit(snap)
-        except Exception as exc:
-            self._poll_error_streak += 1
-            if self._poll_error_streak == 3:
-                self.statusMessage.emit(f"遥测轮询超时 ({exc})，等待链路恢复...")
+    # ==================== 主口后台非阻塞轮询线程 ====================
+
+    def _start_poller(self) -> None:
+        self._stop_poller()
+        self._poll_stop.clear()
+        self._poll_ok_count = 0
+        self._vofa_pkt_count = 0
+        self._poll_thread = threading.Thread(
+            target=self._poll_loop, name="KpcdTelemetryPoller", daemon=True
+        )
+        self._poll_thread.start()
+
+    def _stop_poller(self) -> None:
+        self._poll_stop.set()
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            self._poll_thread.join(timeout=0.6)
+        self._poll_thread = None
+
+    def _poll_loop(self) -> None:
+        last_health_t = time.monotonic()
+        last_poll_cnt = 0
+        last_vofa_cnt = 0
+
+        while not self._poll_stop.is_set():
+            t0 = time.monotonic()
+            client = self.client
+            if client is None or not self.is_connected:
+                break
+
+            if not self._is_polling_paused():
+                try:
+                    snap: TelemetrySnapshot = client.read_telemetry()
+                    self._poll_error_streak = 0
+                    self._poll_ok_count += 1
+                    self.telemetryUpdated.emit(snap)
+                except Exception as exc:
+                    if self._poll_stop.is_set():
+                        break
+                    self._poll_error_streak += 1
+                    if self._poll_error_streak == 3:
+                        self.statusMessage.emit(f"遥测轮询超时 ({exc})，后台持续尝试恢复...")
+
+            now = time.monotonic()
+            dt_health = now - last_health_t
+            if dt_health >= 0.45:
+                cur_poll = self._poll_ok_count
+                cur_vofa = self._vofa_pkt_count
+                poll_hz = (cur_poll - last_poll_cnt) / dt_health
+                vofa_hz = (cur_vofa - last_vofa_cnt) / dt_health
+                last_poll_cnt = cur_poll
+                last_vofa_cnt = cur_vofa
+                last_health_t = now
+                try:
+                    self.linkHealthUpdated.emit(
+                        SessionLinkHealth(
+                            stats=client.get_link_stats(),
+                            poll_hz=poll_hz,
+                            vofa_hz=vofa_hz,
+                        )
+                    )
+                except Exception:
+                    pass
+
+            sleep_s = self._poll_interval_s - (time.monotonic() - t0)
+            if sleep_s > 0.0:
+                self._poll_stop.wait(sleep_s)
 
     # ==================== 独立高速口 (DBG_TX) 线程 ====================
 
@@ -216,6 +310,7 @@ class StudioSession(QObject):
             if chunk:
                 pkts, lines = self._demux.feed(chunk)
                 if pkts:
+                    self._vofa_pkt_count += len(pkts)
                     self.scopeSamplesBatch.emit([p.values for p in pkts])
                 for line in lines:
                     self._handle_debug_text(line)

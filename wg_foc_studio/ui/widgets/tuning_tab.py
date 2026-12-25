@@ -149,7 +149,8 @@ class TuningTab(QWidget):
         body.addWidget(scroll, 5)
 
         # ---- 右侧：离线物理自整定计算器 & 二阶陷波器预览 ----
-        calc_tabs = QTabWidget()
+        self.calc_tabs = QTabWidget()
+        calc_tabs = self.calc_tabs
 
         # Tab A: 电流环极零点 + LQR DARE + ADRC 自整定
         w_auto = QWidget()
@@ -297,6 +298,18 @@ class TuningTab(QWidget):
     def _update_notch_plot(self) -> None:
         freqs, db = calc_notch_bode(self.n_f0.value(), self.n_bw.value(), self.n_fs.value())
         self.notch_curve.setData(freqs, db)
+
+    def apply_notch_frequency(self, freq_hz: float) -> None:
+        """响应示波器 FFT 主峰联动：自动切至陷波器预览页、填入中心频率并推荐 -3 dB 带宽。"""
+        f0 = max(self.n_f0.minimum(), min(self.n_f0.maximum(), float(freq_hz)))
+        bw = max(self.n_bw.minimum(), min(self.n_bw.maximum(), round(f0 * 0.15, 1)))
+        self.calc_tabs.setCurrentIndex(1)
+        self.n_f0.setValue(f0)
+        self.n_bw.setValue(bw)
+        self._update_notch_plot()
+        self.session.statusMessage.emit(
+            f"已将示波器 FFT 共振峰 f0={f0:.1f} Hz (推荐带宽 {bw:.1f} Hz) 填入机械谐振陷波器预览"
+        )
 
     def read_all_from_device(self) -> None:
         if self.session.client is None:

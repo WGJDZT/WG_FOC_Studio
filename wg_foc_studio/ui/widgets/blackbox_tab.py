@@ -1,12 +1,14 @@
-"""64 帧故障黑匣子（Blackbox）自动捕获、多子图同步时间轴回放与 32 位故障解码页签。"""
+"""64 帧故障黑匣子（Blackbox）多历史快照管理、三联同步游标回放与 32 位故障解码页签。"""
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -29,12 +31,13 @@ from wg_foc_studio.ui.session_controller import StudioSession
 
 
 class BlackboxTab(QWidget):
-    """还原 WG_FOC 致命故障前 75% + 后 25% 共 64 帧高速现场录波，辅助精准定位烧管/过压/失步根因。"""
+    """还原 WG_FOC 致命故障前 75% + 后 25% 共 64 帧高速现场录波，支持多轮历史归档与点击行联动游标。"""
 
     def __init__(self, session: StudioSession, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.session = session
         self._capture: BlackboxCapture | None = None
+        self._history: list[tuple[str, BlackboxCapture]] = []
         self._build_ui()
         self.session.blackboxCaptured.connect(self.load_capture)
 
@@ -42,11 +45,18 @@ class BlackboxTab(QWidget):
         root = QVBoxLayout(self)
 
         bar = QHBoxLayout()
+        bar.addWidget(QLabel("历史快照:"))
+        self.history_combo = QComboBox()
+        self.history_combo.setMinimumWidth(220)
+        self.history_combo.addItem("(暂无已捕获黑匣子)")
+        self.history_combo.currentIndexChanged.connect(self._on_history_selected)
+        bar.addWidget(self.history_combo)
+
         self.lbl_summary = QLabel("等待 PB10 DBG_TX / KPCD 端口 0x09 自动捕获故障黑匣子，或手动导入 CSV...")
         self.lbl_summary.setStyleSheet("color: #FDE68A; font-weight: 700;")
         bar.addWidget(self.lbl_summary, 1)
 
-        btn_load = QPushButton("导入黑匣子 CSV / 日志")
+        btn_load = QPushButton("导入 CSV / 日志")
         btn_load.setObjectName("primaryBtn")
         btn_load.clicked.connect(self._on_import)
         bar.addWidget(btn_load)
@@ -56,7 +66,7 @@ class BlackboxTab(QWidget):
         bar.addWidget(btn_save)
         root.addLayout(bar)
 
-        self.lbl_advice = QLabel("")
+        self.lbl_advice = QLabel("提示：点击下方表格任意一行，上方三联同步波形将以青色游标联动定位该帧瞬间。")
         self.lbl_advice.setWordWrap(True)
         self.lbl_advice.setStyleSheet(
             "background-color: #1E293B; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; color: #CBD5E1;"
@@ -89,30 +99,65 @@ class BlackboxTab(QWidget):
         self.c_spd = self.p_bus.plot([], [], pen=pg.mkPen("#14B8A6", width=2), name="Speed (rad/s)")
 
         self._trig_lines: list[pg.InfiniteLine] = []
+        self._inspect_lines: list[pg.InfiniteLine] = []
         for p in (self.p_curr, self.p_volt, self.p_bus):
-            line = pg.InfiniteLine(
+            trig_line = pg.InfiniteLine(
                 pos=0, angle=90, movable=False, pen=pg.mkPen("#EF4444", width=2, style=Qt.PenStyle.DashLine)
             )
-            line.setVisible(False)
-            p.addItem(line)
-            self._trig_lines.append(line)
+            trig_line.setVisible(False)
+            p.addItem(trig_line)
+            self._trig_lines.append(trig_line)
+
+            inspect_line = pg.InfiniteLine(
+                pos=0, angle=90, movable=False, pen=pg.mkPen("#38BDF8", width=1.8, style=Qt.PenStyle.DotLine)
+            )
+            inspect_line.setVisible(False)
+            p.addItem(inspect_line)
+            self._inspect_lines.append(inspect_line)
             pl.addWidget(p)
 
         splitter.addWidget(plot_wrap)
 
-        # 下半区：64 帧逐帧明细表
+        # 下半区：64 帧逐帧明细表（点击任意行同步联动上方三联游标）
         self.table = QTableWidget(0, 10)
         self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setHorizontalHeaderLabels(
             ["帧号", "Id (A)", "Iq (A)", "Ud (V)", "Uq (V)", "Vbus (V)", "电角 (rad)", "转速 (rad/s)", "故障掩码", "中文故障解析"]
         )
         self.table.horizontalHeader().setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        self.table.currentCellChanged.connect(self._on_row_selected)
         splitter.addWidget(self.table)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         root.addWidget(splitter, 1)
 
-    def load_capture(self, capture: BlackboxCapture) -> None:
+    @property
+    def history_count(self) -> int:
+        return len(self._history)
+
+    def load_capture(self, capture: BlackboxCapture, *, record_history: bool = True) -> None:
+        if not capture.frames:
+            return
+        if record_history:
+            stamp = time.strftime("%H:%M:%S")
+            summary = format_foc_fault_summary(capture.combined_fault_mask)
+            label = f"#{len(self._history) + 1} [{stamp}] {summary} ({len(capture.frames)}帧)"
+            self._history.append((label, capture))
+            self.history_combo.blockSignals(True)
+            if len(self._history) == 1:
+                self.history_combo.clear()
+            self.history_combo.addItem(label)
+            self.history_combo.setCurrentIndex(len(self._history) - 1)
+            self.history_combo.blockSignals(False)
+
+        self._render_capture(capture)
+
+    def _on_history_selected(self, idx: int) -> None:
+        if 0 <= idx < len(self._history):
+            self._render_capture(self._history[idx][1])
+
+    def _render_capture(self, capture: BlackboxCapture) -> None:
         self._capture = capture
         frames = capture.frames
         if not frames:
@@ -132,6 +177,8 @@ class BlackboxTab(QWidget):
                 line.setVisible(True)
             else:
                 line.setVisible(False)
+        for line in self._inspect_lines:
+            line.setVisible(False)
 
         mask = capture.combined_fault_mask
         trig_txt = f"触发帧 idx={frames[trig].idx}" if trig is not None else "无致命触发标记"
@@ -146,6 +193,7 @@ class BlackboxTab(QWidget):
         else:
             self.lbl_advice.setText("当前黑匣子录波帧中未包含致命故障位。")
 
+        self.table.blockSignals(True)
         self.table.setRowCount(len(frames))
         for r, f in enumerate(frames):
             vals = (
@@ -166,15 +214,34 @@ class BlackboxTab(QWidget):
                 if f.fault_flags != 0:
                     item.setForeground(Qt.GlobalColor.red if c >= 8 else Qt.GlobalColor.yellow)
                 self.table.setItem(r, c, item)
+        self.table.blockSignals(False)
+
+        if trig is not None:
+            self.table.selectRow(trig)
+            self._on_row_selected(trig, 0, -1, -1)
+
+    def _on_row_selected(self, row: int, _col: int, _prev_r: int, _prev_c: int) -> None:
+        if self._capture is None or not (0 <= row < len(self._capture.frames)):
+            return
+        f = self._capture.frames[row]
+        for line in self._inspect_lines:
+            line.setPos(f.idx)
+            line.setVisible(True)
+        self.session.statusMessage.emit(
+            f"黑匣子定位帧 idx={f.idx}: Id={f.id_a:+.2f}A, Iq={f.iq_a:+.2f}A, "
+            f"Ud={f.ud_v:+.2f}V, Uq={f.uq_v:+.2f}V, Vbus={f.vbus_v:.2f}V, ω={f.mech_speed_rad_s:+.2f} rad/s"
+        )
 
     def _on_import(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "导入故障黑匣子 CSV / 串口日志", "", "CSV / 文本 (*.csv *.txt *.log);;All (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入故障黑匣子 CSV / 串口日志", "", "CSV / 文本 (*.csv *.txt *.log);;All (*)"
+        )
         if not path:
             return
         text = Path(path).read_text(encoding="utf-8", errors="ignore")
         cap = parse_blackbox_text(text)
         if cap.frames:
-            self.load_capture(cap)
+            self.load_capture(cap, record_history=True)
             self.session.statusMessage.emit(f"已导入 {len(cap.frames)} 帧故障黑匣子录波")
         else:
             self.session.errorOccurred.emit("所选文件未解析到有效的 BB,... 故障黑匣子记录")
