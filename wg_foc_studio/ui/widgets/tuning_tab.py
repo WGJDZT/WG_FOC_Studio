@@ -28,6 +28,7 @@ from wg_foc_studio.analysis import (
     design_lqr_speed,
 )
 from wg_foc_studio.protocol import COUNTS_TO_RAD, RAD_TO_COUNTS
+from wg_foc_studio.reports import export_foc_config_c_header
 from wg_foc_studio.ui.session_controller import StudioSession
 
 
@@ -62,13 +63,17 @@ class TuningTab(QWidget):
         btn_write.clicked.connect(self.write_all_to_device)
         top.addWidget(btn_write)
 
-        btn_exp = QPushButton("导出参数 JSON")
+        btn_exp = QPushButton("导出 JSON")
         btn_exp.clicked.connect(self._export_profile)
         top.addWidget(btn_exp)
 
-        btn_imp = QPushButton("导入参数 JSON")
+        btn_imp = QPushButton("导入 JSON")
         btn_imp.clicked.connect(self._import_profile)
         top.addWidget(btn_imp)
+
+        btn_c = QPushButton("导出 C 头文件 (.h)")
+        btn_c.clicked.connect(self._export_c_header)
+        top.addWidget(btn_c)
         top.addStretch(1)
         root.addLayout(top)
 
@@ -428,3 +433,40 @@ class TuningTab(QWidget):
             if key in data:
                 spin.setValue(float(data[key]))
         self.session.statusMessage.emit(f"已载入参数快照 {path}（点击【下发全部修改】应用至驱动板）")
+
+    def build_c_header_text(self) -> str:
+        """收集当前调参台参数并格式化为 WG_FOC C 头文件文本。"""
+        params = {
+            "pid_iq_kp": self.sp_iq_kp.value(),
+            "pid_iq_ki": self.sp_iq_ki.value(),
+            "pid_id_kp": self.sp_id_kp.value(),
+            "pid_id_ki": self.sp_id_ki.value(),
+            "pid_speed_kp": self.sp_spd_kp.value(),
+            "pid_speed_ki": self.sp_spd_ki.value(),
+            "pid_pos_kp": self.sp_pos_kp.value(),
+            "pid_pos_ki": self.sp_pos_ki.value(),
+            "max_cur_a": self.sp_imax.value(),
+            "tp_vel_rad_s": self.sp_tp_spd.value(),
+            "tp_acc_rad_s2": self.sp_tp_acc.value(),
+            "tp_dec_rad_s2": self.sp_tp_dec.value(),
+            "vbus_min_v": self.sp_vmin.value(),
+            "vbus_max_v": self.sp_vmax.value(),
+            "temp_max_c": self.sp_temp_err.value(),
+            "notch_f0_hz": self.n_f0.value(),
+            "notch_bw_hz": self.n_bw.value(),
+        }
+        return export_foc_config_c_header(
+            params,
+            ctrl_path=str(self.path_combo.currentData() or "CASCADE_PID"),
+            device_info=self.session.device_info,
+        )
+
+    def _export_c_header(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出 WG_FOC 固件配置 C 头文件", "wg_foc_tuned_params.h", "C Header (*.h)"
+        )
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as fp:
+            fp.write(self.build_c_header_text())
+        self.session.statusMessage.emit(f"固件配置 C 头文件已导出至 {path}")

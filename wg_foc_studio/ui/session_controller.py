@@ -23,6 +23,7 @@ from wg_foc_studio.transport import (
     LinkStats,
     SerialByteTransport,
     VirtualCdfocTransport,
+    VirtualMultiAxisBusTransport,
 )
 
 
@@ -60,6 +61,7 @@ class StudioSession(QObject):
         self.scope_transport: AbstractByteTransport | None = None
         self.client: KpcdClient | None = None
         self.virtual_sim: VirtualCdfocTransport | None = None
+        self.virtual_bus: VirtualMultiAxisBusTransport | None = None
         self.device_info: str = ""
 
         # 主口后台非阻塞遥测线程状态
@@ -85,7 +87,7 @@ class StudioSession(QObject):
 
     @property
     def is_simulated(self) -> bool:
-        return self.virtual_sim is not None and self.is_connected
+        return (self.virtual_sim is not None or self.virtual_bus is not None) and self.is_connected
 
     @property
     def poll_interval_ms(self) -> int:
@@ -97,10 +99,25 @@ class StudioSession(QObject):
         sim = VirtualCdfocTransport(mac=mac, ctrl_path=ctrl_path)
         sim.open()
         self.virtual_sim = sim
+        self.virtual_bus = None
         self.transport = sim
         self.client = KpcdClient(sim, target_mac=mac)
         self._wire_client_listeners()
         self._start_scope_reader(sim.scope_transport)
+        self._post_connect_handshake()
+
+    def connect_virtual_multi(self) -> None:
+        """一键连接内置 3 轴共享虚拟 RS-485/CDBUS 总线（MAC 0x01/0x02/0x03，免硬件体验多轴切换与广播急停）。"""
+        self.disconnect()
+        bus = VirtualMultiAxisBusTransport()
+        bus.open()
+        self.virtual_bus = bus
+        self.virtual_sim = bus.active_node
+        self.transport = bus
+        first_mac = bus.node_macs[0]
+        self.client = KpcdClient(bus, target_mac=first_mac)
+        self._wire_client_listeners()
+        self._start_scope_reader(bus.scope_transport)
         self._post_connect_handshake()
 
     def connect_serial(
@@ -116,6 +133,7 @@ class StudioSession(QObject):
         tr = SerialByteTransport(port=port, baudrate=baudrate)
         tr.open()
         self.virtual_sim = None
+        self.virtual_bus = None
         self.transport = tr
         self.client = KpcdClient(tr, target_mac=target_mac)
         self._wire_client_listeners()
@@ -156,6 +174,7 @@ class StudioSession(QObject):
         self.transport = None
         self.client = None
         self.virtual_sim = None
+        self.virtual_bus = None
         self.device_info = ""
         self.connectedChanged.emit(False, "")
         self.statusMessage.emit("已断开设备连接")
@@ -164,8 +183,17 @@ class StudioSession(QObject):
         self._poll_interval_s = max(0.015, min(1.0, float(ms) / 1000.0))
 
     def set_target_mac(self, mac: int) -> None:
+        mac_u8 = mac & 0xFF
         if self.client is not None:
-            self.client.target_mac = mac & 0xFF
+            self.client.target_mac = mac_u8
+        if self.virtual_bus is not None:
+            node = self.virtual_bus.get_node(mac_u8)
+            if node is not None:
+                self.virtual_bus.set_active_scope_mac(mac_u8)
+                self.virtual_sim = node
+                if self.scope_transport is not node.scope_transport:
+                    # 仅切换监听对象，不关闭虚拟总线所属节点的底层队列
+                    self._switch_scope_reader_soft(node.scope_transport)
 
     @contextlib.contextmanager
     def suspend_polling(self) -> Iterator[None]:
@@ -280,16 +308,32 @@ class StudioSession(QObject):
         )
         self._scope_thread.start()
 
+    def _switch_scope_reader_soft(self, transport: AbstractByteTransport) -> None:
+        """多轴虚拟总线切换焦点节点时，仅切换后台读取目标而不关闭其他节点的虚拟队列。"""
+        self._scope_stop.set()
+        if self._scope_thread is not None and self._scope_thread.is_alive():
+            self._scope_thread.join(timeout=0.5)
+        self._scope_thread = None
+        self.scope_transport = transport
+        self._demux.reset()
+        self._bb_collector = BlackboxStreamCollector()
+        self._scope_stop.clear()
+        self._scope_thread = threading.Thread(
+            target=self._scope_loop, name="DbgTxScopeReader", daemon=True
+        )
+        self._scope_thread.start()
+
     def _stop_scope_reader(self) -> None:
         self._scope_stop.set()
         if self._scope_thread is not None and self._scope_thread.is_alive():
             self._scope_thread.join(timeout=0.5)
         self._scope_thread = None
         if self.scope_transport is not None:
-            try:
-                self.scope_transport.close()
-            except Exception:
-                pass
+            if self.virtual_bus is None:
+                try:
+                    self.scope_transport.close()
+                except Exception:
+                    pass
             self.scope_transport = None
 
     def _handle_debug_text(self, text: str) -> None:

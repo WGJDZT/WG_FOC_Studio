@@ -1,8 +1,9 @@
-"""高速双源实时示波器、测量游标、实时 FFT 频谱与阶跃响应指标分析页签。"""
+"""专业级高速示波器页签：双源采集、边沿单次触发、FFT/阶跃自测、dq 矢量圆与闭环扫频实测 Bode。"""
 
 from __future__ import annotations
 
 import csv
+import math
 import time
 from collections import deque
 
@@ -14,16 +15,22 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from wg_foc_studio.analysis import analyze_step_response, compute_fft_spectrum
+from wg_foc_studio.analysis import (
+    SignalGenConfig,
+    analyze_step_response,
+    compute_empirical_bode,
+    compute_fft_spectrum,
+    eval_signal_sample,
+)
 from wg_foc_studio.protocol import KPCD_STATE_SPEED, RAD_TO_COUNTS, TelemetrySnapshot
 from wg_foc_studio.ui.session_controller import StudioSession
 from wg_foc_studio.ui.theme import SCOPE_COLORS
@@ -33,7 +40,7 @@ KPCD_TEL_NAMES = ("Iq (A)", "Id (A)", "转速 (rad/s)", "位置 (rev)", "母线�
 
 
 class ScopeTab(QWidget):
-    """硬件加速 8 通道实时示波器 + 十字测量游标 + 实时 FFT/陷波联动 + 一键阶跃自测。"""
+    """硬件加速 8 通道实时示波器 + 边沿触发 + FFT/阶跃自测 + dq/霍尔矢量圆 + 闭环扫频 Bode。"""
 
     applyNotchFrequencyRequested = Signal(float)
 
@@ -45,53 +52,103 @@ class ScopeTab(QWidget):
         self._t0 = time.monotonic()
         self._t_buf: deque[float] = deque(maxlen=self._max_pts)
         self._ch_bufs: list[deque[float]] = [deque(maxlen=self._max_pts) for _ in range(8)]
+        self._hall_alpha_buf: deque[float] = deque(maxlen=400)
+        self._hall_beta_buf: deque[float] = deque(maxlen=400)
         self._est_fs_hz = 200.0
         self._last_fft_peak_hz: float | None = None
+
+        # 边沿触发单次捕获状态
+        self._trig_armed = False
+        self._trig_fired = False
+        self._trig_post_remaining = 0
+        self._trig_prev_val: float | None = None
+
+        # 阶跃自测与扫频 Bode 状态
         self._step_test_active = False
+        self._bode_active = False
+        self._bode_t0 = 0.0
+        self._bode_cur_u = 0.0
+        self._bode_vofa_fed = False
+        self._bode_u_buf: list[float] = []
+        self._bode_y_buf: list[float] = []
+        self._bode_last_speed = 0.0
+        self._bode_timer = QTimer(self)
+        self._bode_timer.setInterval(20)  # 50 Hz 扫频同步激励下发
+        self._bode_timer.timeout.connect(self._on_bode_tick)
 
         self._build_ui()
 
         self._render_timer = QTimer(self)
-        self._render_timer.setInterval(33)  # ~30 FPS 平滑刷新，极低 CPU 占用
+        self._render_timer.setInterval(33)  # ~30 FPS 平滑刷新
         self._render_timer.timeout.connect(self._refresh_plots)
         self._render_timer.start()
 
         self.session.scopeSamplesBatch.connect(self._on_vofa_batch)
         self.session.telemetryUpdated.connect(self._on_kpcd_telemetry)
-        self.session.emergencyStopTriggered.connect(self._abort_auto_step)
+        self.session.emergencyStopTriggered.connect(self._abort_all_active_tests)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setSpacing(8)
+        root.setSpacing(6)
 
-        # ---- 顶部示波器控制栏 ----
+        # ---- 1. 顶部数据源、窗长与边沿触发控制栏 ----
         bar = QHBoxLayout()
         bar.addWidget(QLabel("数据源:"))
         self.src_combo = QComboBox()
-        self.src_combo.addItem("PB10 DBG_TX (VOFA+ JustFloat 高速流)", "vofa")
-        self.src_combo.addItem("KPCD 实时遥测 (6 通道全量监控)", "kpcd")
+        self.src_combo.addItem("PB10 DBG_TX (VOFA+ JustFloat)", "vofa")
+        self.src_combo.addItem("KPCD 实时遥测 (6 通道)", "kpcd")
         self.src_combo.currentIndexChanged.connect(self._on_source_changed)
         bar.addWidget(self.src_combo)
 
-        bar.addWidget(QLabel("显示窗长:"))
+        bar.addWidget(QLabel("窗长:"))
         self.win_combo = QComboBox()
         for sec in (2, 5, 10, 20):
             self.win_combo.addItem(f"{sec} s", float(sec))
         self.win_combo.setCurrentIndex(1)
         bar.addWidget(self.win_combo)
 
-        self.btn_pause = QPushButton("暂停采集")
+        self.btn_pause = QPushButton("暂停")
         self.btn_pause.setCheckable(True)
         self.btn_pause.toggled.connect(self._toggle_pause)
         bar.addWidget(self.btn_pause)
 
-        self.btn_clear = QPushButton("清空波形")
+        self.btn_clear = QPushButton("清空")
         self.btn_clear.clicked.connect(self.clear_buffers)
         bar.addWidget(self.btn_clear)
 
-        self.chk_cursor = QCheckBox("测量游标 (Δt/Δy)")
+        self.chk_cursor = QCheckBox("游标(Δt/Δy)")
         self.chk_cursor.toggled.connect(self._toggle_cursors)
         bar.addWidget(self.chk_cursor)
+
+        # 边沿触发单次捕获控件组
+        bar.addWidget(QLabel("触发:"))
+        self.trig_mode_combo = QComboBox()
+        self.trig_mode_combo.addItem("自由连续 (Auto)", "auto")
+        self.trig_mode_combo.addItem("单次上升沿 ↑", "rising")
+        self.trig_mode_combo.addItem("单次下降沿 ↓", "falling")
+        self.trig_mode_combo.currentIndexChanged.connect(self._on_trigger_cfg_changed)
+        bar.addWidget(self.trig_mode_combo)
+
+        self.trig_ch_combo = QComboBox()
+        for i in range(4):
+            self.trig_ch_combo.addItem(f"CH{i}", i)
+        self.trig_ch_combo.setCurrentIndex(3)
+        bar.addWidget(self.trig_ch_combo)
+
+        self.trig_level_spin = QDoubleSpinBox()
+        self.trig_level_spin.setRange(-500.0, 500.0)
+        self.trig_level_spin.setDecimals(2)
+        self.trig_level_spin.setValue(5.0)
+        self.trig_level_spin.setMaximumWidth(78)
+        bar.addWidget(self.trig_level_spin)
+
+        self.btn_arm_trig = QPushButton("待命 Arm")
+        self.btn_arm_trig.clicked.connect(self.arm_trigger)
+        bar.addWidget(self.btn_arm_trig)
+
+        self.lbl_trig_state = QLabel("AUTO")
+        self.lbl_trig_state.setStyleSheet("color: #94A3B8; font-weight: 700;")
+        bar.addWidget(self.lbl_trig_state)
 
         self.btn_export = QPushButton("导出 CSV")
         self.btn_export.clicked.connect(self._export_csv)
@@ -103,7 +160,7 @@ class ScopeTab(QWidget):
         bar.addWidget(self.lbl_rate)
         root.addLayout(bar)
 
-        # ---- 通道开关行 ----
+        # ---- 2. 通道开关行 ----
         ch_row = QHBoxLayout()
         self.ch_checks: list[QCheckBox] = []
         for i in range(8):
@@ -115,7 +172,7 @@ class ScopeTab(QWidget):
         ch_row.addStretch(1)
         root.addLayout(ch_row)
 
-        # ---- 主绘图区 + 底部 DSP 分析分割区 ----
+        # ---- 3. 上下分割区：实时时域波形 + 3 合 1 专业研发分析台 ----
         splitter = QSplitter(Qt.Orientation.Vertical)
 
         # 上半区：主时域示波器
@@ -129,26 +186,28 @@ class ScopeTab(QWidget):
             pen = pg.mkPen(color=SCOPE_COLORS[i], width=2)
             self.curves.append(self.plot.plot([], [], pen=pen, name=VOFA_DEFAULT_NAMES[i]))
 
-        # 可拖拽双竖直测量游标 + 阶跃目标水平虚线
+        # 可拖拽测量游标 + 阶跃目标虚线 + 边沿触发定位线
         self.cursor_a = pg.InfiniteLine(pos=0.0, angle=90, movable=True, pen=pg.mkPen("#FACC15", style=Qt.PenStyle.DashLine))
         self.cursor_b = pg.InfiniteLine(pos=1.0, angle=90, movable=True, pen=pg.mkPen("#F472B6", style=Qt.PenStyle.DashLine))
         self.step_ref_line = pg.InfiniteLine(
             pos=0.0, angle=0, movable=False, pen=pg.mkPen("#4ADE80", width=1.5, style=Qt.PenStyle.DotLine)
         )
-        self.cursor_a.setVisible(False)
-        self.cursor_b.setVisible(False)
-        self.step_ref_line.setVisible(False)
+        self.trig_vline = pg.InfiniteLine(
+            pos=0.0, angle=90, movable=False, pen=pg.mkPen("#C084FC", width=2, style=Qt.PenStyle.DashLine)
+        )
+        for ln in (self.cursor_a, self.cursor_b, self.step_ref_line, self.trig_vline):
+            ln.setVisible(False)
+            self.plot.addItem(ln)
         self.cursor_a.sigPositionChanged.connect(self._update_cursor_readout)
         self.cursor_b.sigPositionChanged.connect(self._update_cursor_readout)
-        self.plot.addItem(self.cursor_a)
-        self.plot.addItem(self.cursor_b)
-        self.plot.addItem(self.step_ref_line)
         splitter.addWidget(self.plot)
 
-        # 下半区：实时 FFT 频谱与阶跃指标分析（开发者调试利器）
-        dsp_box = QGroupBox("开发者信号分析仪（FFT 共振峰/6次谐波检测 && 阶跃响应指标评估）")
-        dsp_lay = QVBoxLayout(dsp_box)
+        # 下半区：3 合 1 专业分析页签（FFT/阶跃 | dq矢量圆/霍尔相平面 | 闭环扫频 Bode）
+        self.analyzer_tabs = QTabWidget()
 
+        # 子页 1: FFT 共振峰检测 + 一键速度阶跃自测
+        tab_fft = QWidget()
+        dsp_lay = QVBoxLayout(tab_fft)
         dsp_ctrl = QHBoxLayout()
         dsp_ctrl.addWidget(QLabel("分析通道:"))
         self.dsp_ch_combo = QComboBox()
@@ -189,23 +248,120 @@ class ScopeTab(QWidget):
         dsp_ctrl.addWidget(self.lbl_cursor)
         dsp_lay.addLayout(dsp_ctrl)
 
-        self.lbl_dsp_result = QLabel("提示：点击【计算 FFT 频谱】可快速定位机械谐振峰（填至二阶陷波器）或 6 次电谐波频率。")
+        self.lbl_dsp_result = QLabel("提示：点击【计算 FFT 频谱】定位谐振峰后可一键填入二阶陷波器，或点击【一键速度阶跃自测】自动验收。")
         self.lbl_dsp_result.setStyleSheet("color: #CBD5E1;")
         dsp_lay.addWidget(self.lbl_dsp_result)
 
         self.fft_plot = pg.PlotWidget()
-        self.fft_plot.setMinimumHeight(140)
+        self.fft_plot.setMinimumHeight(130)
         self.fft_plot.showGrid(x=True, y=True, alpha=0.25)
         self.fft_plot.setLabel("bottom", "频率", units="Hz")
         self.fft_plot.setLabel("left", "幅值", units="dB")
         self.fft_curve = self.fft_plot.plot([], [], pen=pg.mkPen("#38BDF8", width=1.8))
         dsp_lay.addWidget(self.fft_plot, 1)
+        self.analyzer_tabs.addTab(tab_fft, "FFT 共振峰 && 阶跃自测")
 
-        splitter.addWidget(dsp_box)
+        # 子页 2: dq 电流矢量圆 & 线性霍尔 Clarke α-β 相平面
+        tab_xy = QWidget()
+        xy_root = QVBoxLayout(tab_xy)
+        xy_bar = QHBoxLayout()
+        xy_bar.addWidget(QLabel("电流限幅圆半径 I_max (A):"))
+        self.xy_imax_spin = QDoubleSpinBox()
+        self.xy_imax_spin.setRange(0.5, 100.0)
+        self.xy_imax_spin.setValue(10.0)
+        self.xy_imax_spin.valueChanged.connect(self._update_imax_circle)
+        xy_bar.addWidget(self.xy_imax_spin)
+        xy_bar.addStretch(1)
+        self.lbl_xy_info = QLabel("电流矢量 |Is| = 0.00 A | 霍尔圆度诊断：等待采样")
+        self.lbl_xy_info.setStyleSheet("color: #93C5FD; font-weight: 600;")
+        xy_bar.addWidget(self.lbl_xy_info)
+        xy_root.addLayout(xy_bar)
+
+        xy_plots = QHBoxLayout()
+        self.dq_plot = pg.PlotWidget(title="d-q 电流矢量轨迹与电流限幅圆 (Id vs Iq)")
+        self.dq_plot.setAspectLocked(True)
+        self.dq_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.dq_plot.setLabel("bottom", "Id", units="A")
+        self.dq_plot.setLabel("left", "Iq", units="A")
+        self.dq_circle_curve = self.dq_plot.plot([], [], pen=pg.mkPen("#F59E0B", width=1.4, style=Qt.PenStyle.DashLine))
+        self.dq_trail_curve = self.dq_plot.plot([], [], pen=pg.mkPen("#38BDF8", width=1.6))
+        self.dq_head_pt = self.dq_plot.plot([], [], pen=None, symbol="o", symbolSize=8, symbolBrush="#22C55E")
+        xy_plots.addWidget(self.dq_plot, 1)
+
+        self.hall_xy_plot = pg.PlotWidget(title="线性霍尔 Clarke α-β 李萨如圆（检查偏置/偏心/饱和）")
+        self.hall_xy_plot.setAspectLocked(True)
+        self.hall_xy_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.hall_xy_plot.setLabel("bottom", "Hall α (counts)")
+        self.hall_xy_plot.setLabel("left", "Hall β (counts)")
+        self.hall_xy_curve = self.hall_xy_plot.plot([], [], pen=pg.mkPen("#A855F7", width=1.6))
+        xy_plots.addWidget(self.hall_xy_plot, 1)
+        xy_root.addLayout(xy_plots, 1)
+        self._update_imax_circle()
+        self.analyzer_tabs.addTab(tab_xy, "dq 矢量圆 && 霍尔相平面")
+
+        # 子页 3: 一键闭环扫频实测 Bode 带宽
+        tab_bode = QWidget()
+        bd_root = QVBoxLayout(tab_bode)
+        bd_bar = QHBoxLayout()
+        bd_bar.addWidget(QLabel("扫频幅值 (rad/s):"))
+        self.bode_amp_spin = QDoubleSpinBox()
+        self.bode_amp_spin.setRange(1.0, 50.0)
+        self.bode_amp_spin.setValue(8.0)
+        bd_bar.addWidget(self.bode_amp_spin)
+
+        bd_bar.addWidget(QLabel("频段 (Hz):"))
+        self.bode_f0_spin = QDoubleSpinBox()
+        self.bode_f0_spin.setRange(0.5, 10.0)
+        self.bode_f0_spin.setValue(1.0)
+        bd_bar.addWidget(self.bode_f0_spin)
+        bd_bar.addWidget(QLabel("→"))
+        self.bode_f1_spin = QDoubleSpinBox()
+        self.bode_f1_spin.setRange(5.0, 24.0)
+        self.bode_f1_spin.setValue(20.0)
+        bd_bar.addWidget(self.bode_f1_spin)
+
+        self.btn_run_bode = QPushButton("▶ 一键闭环扫频测 Bode 带宽")
+        self.btn_run_bode.setObjectName("primaryBtn")
+        self.btn_run_bode.clicked.connect(lambda _=False: self.start_closed_loop_bode_sweep())
+        bd_bar.addWidget(self.btn_run_bode)
+
+        bd_bar.addStretch(1)
+        self.lbl_bode_result = QLabel("待测：点击左侧按钮将执行 2.2s 线性 Chirp 扫频，直接测出真实 -3 dB 闭环带宽与谐振峰 Mr。")
+        self.lbl_bode_result.setStyleSheet("color: #93C5FD; font-weight: 600;")
+        bd_bar.addWidget(self.lbl_bode_result)
+        bd_root.addLayout(bd_bar)
+
+        bd_plots = QHBoxLayout()
+        self.bode_mag_plot = pg.PlotWidget(title="实测闭环幅频特性 |H(jω)| (dB)")
+        self.bode_mag_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.bode_mag_plot.setLabel("bottom", "频率", units="Hz")
+        self.bode_mag_plot.setLabel("left", "增益", units="dB")
+        self.bode_mag_curve = self.bode_mag_plot.plot([], [], pen=pg.mkPen("#38BDF8", width=2))
+        self.bode_3db_line = pg.InfiniteLine(
+            pos=-3.0, angle=0, movable=False, pen=pg.mkPen("#F59E0B", style=Qt.PenStyle.DashLine)
+        )
+        self.bode_mag_plot.addItem(self.bode_3db_line)
+        bd_plots.addWidget(self.bode_mag_plot, 1)
+
+        self.bode_phase_plot = pg.PlotWidget(title="实测闭环相频特性 ∠H(jω) (°)")
+        self.bode_phase_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.bode_phase_plot.setLabel("bottom", "频率", units="Hz")
+        self.bode_phase_plot.setLabel("left", "相位", units="deg")
+        self.bode_phase_curve = self.bode_phase_plot.plot([], [], pen=pg.mkPen("#F43F5E", width=2))
+        bd_plots.addWidget(self.bode_phase_plot, 1)
+        bd_root.addLayout(bd_plots, 1)
+        self.analyzer_tabs.addTab(tab_bode, "闭环扫频测 Bode 带宽")
+
+        splitter.addWidget(self.analyzer_tabs)
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 3)
-        splitter.setSizes([450, 260])
+        splitter.setSizes([430, 270])
         root.addWidget(splitter, 1)
+
+    def _update_imax_circle(self) -> None:
+        r = self.xy_imax_spin.value()
+        theta = np.linspace(0.0, 2.0 * math.pi, 129)
+        self.dq_circle_curve.setData(r * np.cos(theta), r * np.sin(theta))
 
     def _on_source_changed(self) -> None:
         self.clear_buffers()
@@ -217,21 +373,98 @@ class ScopeTab(QWidget):
             self.ch_checks[i].setVisible(i < len(names))
             self.dsp_ch_combo.setItemText(i, lbl)
 
+    def _on_trigger_cfg_changed(self) -> None:
+        mode = str(self.trig_mode_combo.currentData() or "auto")
+        if mode == "auto":
+            self._trig_armed = False
+            self._trig_fired = False
+            self.trig_vline.setVisible(False)
+            self.lbl_trig_state.setText("AUTO")
+            self.lbl_trig_state.setStyleSheet("color: #94A3B8; font-weight: 700;")
+        else:
+            self.arm_trigger()
+
+    def arm_trigger(self) -> None:
+        """使边沿触发进入单次待命状态（触发后自动多录一段后置窗口并暂停冻结画面）。"""
+        mode = str(self.trig_mode_combo.currentData() or "auto")
+        if mode == "auto":
+            self.trig_mode_combo.setCurrentIndex(1)
+            return
+        self._trig_armed = True
+        self._trig_fired = False
+        self._trig_post_remaining = 0
+        self._trig_prev_val = None
+        self.trig_vline.setVisible(False)
+        if self._paused:
+            self.btn_pause.setChecked(False)
+        self.lbl_trig_state.setText("WAIT ⏳")
+        self.lbl_trig_state.setStyleSheet("color: #FACC15; font-weight: 700;")
+
+    def _check_edge_trigger(self, t_sample: float, ch_vals: tuple[float, ...]) -> None:
+        if not self._trig_armed:
+            return
+        if self._trig_fired:
+            self._trig_post_remaining -= 1
+            if self._trig_post_remaining <= 0:
+                self._trig_armed = False
+                self.lbl_trig_state.setText("TRIG'D ✅")
+                self.lbl_trig_state.setStyleSheet("color: #4ADE80; font-weight: 700;")
+                self.btn_pause.setChecked(True)
+            return
+
+        ch = int(self.trig_ch_combo.currentData() or 0)
+        cur = float(ch_vals[ch]) if ch < len(ch_vals) else 0.0
+        lvl = self.trig_level_spin.value()
+        mode = str(self.trig_mode_combo.currentData() or "auto")
+        hit = False
+        if self._trig_prev_val is not None:
+            if mode == "rising" and self._trig_prev_val < lvl <= cur:
+                hit = True
+            elif mode == "falling" and self._trig_prev_val > lvl >= cur:
+                hit = True
+        self._trig_prev_val = cur
+
+        if hit:
+            self._trig_fired = True
+            self._trig_post_remaining = max(30, int(self._est_fs_hz * 0.5))
+            self.trig_vline.setPos(t_sample)
+            self.trig_vline.setVisible(True)
+            self.lbl_trig_state.setText("CAPTURING...")
+            self.lbl_trig_state.setStyleSheet("color: #C084FC; font-weight: 700;")
+
     def _toggle_pause(self, checked: bool) -> None:
         self._paused = checked
-        self.btn_pause.setText("恢复采集" if checked else "暂停采集")
+        self.btn_pause.setText("恢复" if checked else "暂停")
 
     def clear_buffers(self) -> None:
         self._t0 = time.monotonic()
         self._t_buf.clear()
+        self._hall_alpha_buf.clear()
+        self._hall_beta_buf.clear()
         for b in self._ch_bufs:
             b.clear()
         for c in self.curves:
             c.setData([], [])
         self.fft_curve.setData([], [])
+        self.dq_trail_curve.setData([], [])
+        self.dq_head_pt.setData([], [])
+        self.hall_xy_curve.setData([], [])
+        self.trig_vline.setVisible(False)
 
     def _on_vofa_batch(self, batch: list[tuple[float, ...]]) -> None:
-        if self._paused or self.src_combo.currentData() != "vofa" or not batch:
+        if not batch:
+            return
+        # 若正在执行扫频 Bode，直接以全速 VOFA+ 流同步记录 (u_cmd, y_speed) 以获高 Nyquist 带宽
+        if len(batch[-1]) >= 4:
+            self._bode_last_speed = float(batch[-1][3])
+            if self._bode_active:
+                self._bode_vofa_fed = True
+                for vals in batch:
+                    if len(vals) >= 4:
+                        self._bode_u_buf.append(self._bode_cur_u)
+                        self._bode_y_buf.append(float(vals[3]))
+
+        if self._paused or self.src_combo.currentData() != "vofa":
             return
         now = time.monotonic() - self._t0
         n = len(batch)
@@ -244,11 +477,25 @@ class ScopeTab(QWidget):
             t_end = max(now, t_start + n * 1e-4)
         step = (t_end - t_start) / n
         for idx, vals in enumerate(batch, start=1):
-            self._t_buf.append(t_start + idx * step)
+            t_s = t_start + idx * step
+            self._t_buf.append(t_s)
             for ch in range(8):
                 self._ch_bufs[ch].append(float(vals[ch]) if ch < len(vals) else 0.0)
+            self._check_edge_trigger(t_s, vals)
+            if self._paused:
+                break
 
     def _on_kpcd_telemetry(self, tel: TelemetrySnapshot) -> None:
+        self._bode_last_speed = tel.speed_rad_s
+        # 无论示波器选哪个数据源，都实时更新线性霍尔 Clarke α-β 圆度轨迹
+        ha = float(tel.hall_a) - 2048.0
+        hb = float(tel.hall_b) - 2048.0
+        hc = float(tel.hall_c) - 2048.0
+        h_alpha = (2.0 / 3.0) * (ha - 0.5 * hb - 0.5 * hc)
+        h_beta = (1.0 / math.sqrt(3.0)) * (hb - hc)
+        self._hall_alpha_buf.append(h_alpha)
+        self._hall_beta_buf.append(h_beta)
+
         if self._paused or self.src_combo.currentData() != "kpcd":
             return
         t_sample = time.monotonic() - self._t0
@@ -256,28 +503,59 @@ class ScopeTab(QWidget):
         vals = (tel.iq_a, tel.id_a, tel.speed_rad_s, tel.pos_rev, tel.vbus_v, tel.temp_motor_c)
         for ch in range(8):
             self._ch_bufs[ch].append(vals[ch] if ch < len(vals) else 0.0)
+        self._check_edge_trigger(t_sample, vals)
 
     def _refresh_plots(self) -> None:
+        if self._t_buf:
+            t_arr = np.fromiter(self._t_buf, dtype=np.float64)
+            if t_arr.size >= 10:
+                span = t_arr[-1] - t_arr[0]
+                if span > 0.05:
+                    self._est_fs_hz = (t_arr.size - 1) / span
+                    self.lbl_rate.setText(f"采样率: {self._est_fs_hz:.1f} Hz ({t_arr.size} pts)")
+
+            win_s = float(self.win_combo.currentData() or 5.0)
+            t_end = float(t_arr[-1])
+            mask = t_arr >= (t_end - win_s)
+            t_view = t_arr[mask]
+
+            for i, curve in enumerate(self.curves):
+                if self.ch_checks[i].isVisible() and self.ch_checks[i].isChecked():
+                    y_arr = np.fromiter(self._ch_bufs[i], dtype=np.float64)
+                    curve.setData(t_view, y_arr[mask])
+                else:
+                    curve.setData([], [])
+
+            # 当处于“dq 矢量圆 & 霍尔相平面”子页时同步刷新矢量轨迹（避免后台浪费 CPU）
+            if self.analyzer_tabs.currentIndex() == 1:
+                self._refresh_xy_plots()
+
+    def _refresh_xy_plots(self) -> None:
         if not self._t_buf:
             return
-        t_arr = np.fromiter(self._t_buf, dtype=np.float64)
-        if t_arr.size >= 10:
-            span = t_arr[-1] - t_arr[0]
-            if span > 0.05:
-                self._est_fs_hz = (t_arr.size - 1) / span
-                self.lbl_rate.setText(f"采样率: {self._est_fs_hz:.1f} Hz ({t_arr.size} pts)")
+        is_vofa = self.src_combo.currentData() == "vofa"
+        id_ch, iq_ch = (0, 1) if is_vofa else (1, 0)
+        id_arr = np.fromiter(self._ch_bufs[id_ch], dtype=np.float64)[-400:]
+        iq_arr = np.fromiter(self._ch_bufs[iq_ch], dtype=np.float64)[-400:]
+        if id_arr.size > 0:
+            self.dq_trail_curve.setData(id_arr, iq_arr)
+            self.dq_head_pt.setData([id_arr[-1]], [iq_arr[-1]])
+            i_mag = float(math.hypot(id_arr[-1], iq_arr[-1]))
+            i_ang = math.degrees(math.atan2(iq_arr[-1], id_arr[-1]))
+        else:
+            i_mag, i_ang = 0.0, 0.0
 
-        win_s = float(self.win_combo.currentData() or 5.0)
-        t_end = float(t_arr[-1])
-        mask = t_arr >= (t_end - win_s)
-        t_view = t_arr[mask]
+        hall_txt = "霍尔未采样"
+        if len(self._hall_alpha_buf) >= 5:
+            ha = np.fromiter(self._hall_alpha_buf, dtype=np.float64)
+            hb = np.fromiter(self._hall_beta_buf, dtype=np.float64)
+            self.hall_xy_curve.setData(ha, hb)
+            radii = np.hypot(ha, hb)
+            mean_r = float(np.mean(radii))
+            ecc = (float(np.std(radii)) / mean_r * 100.0) if mean_r > 10.0 else 0.0
+            hall_txt = f"霍尔 Clarke 半径≈{mean_r:.0f} cnt, 圆度波动={ecc:.1f}%"
 
-        for i, curve in enumerate(self.curves):
-            if self.ch_checks[i].isVisible() and self.ch_checks[i].isChecked():
-                y_arr = np.fromiter(self._ch_bufs[i], dtype=np.float64)
-                curve.setData(t_view, y_arr[mask])
-            else:
-                curve.setData([], [])
+        self.lbl_xy_info.setText(f"电流矢量 |Is|={i_mag:.2f} A (∠{i_ang:+.1f}°) | {hall_txt}")
 
     def _toggle_cursors(self, enabled: bool) -> None:
         self.cursor_a.setVisible(enabled)
@@ -316,7 +594,6 @@ class ScopeTab(QWidget):
         spec = compute_fft_spectrum(y, self._est_fs_hz)
         self.fft_curve.setData(spec.freqs_hz, spec.mag_db)
         if spec.peaks:
-            # 优先选取 >= 3 Hz 的非低频漂移机械谐振峰作为陷波推荐频率，无则取第一峰值
             notch_cand = next((f for f, _ in spec.peaks if f >= 3.0), spec.peaks[0][0])
             self._last_fft_peak_hz = notch_cand
             self.btn_apply_notch.setEnabled(True)
@@ -351,11 +628,11 @@ class ScopeTab(QWidget):
         )
 
     def run_auto_speed_step_test(self) -> None:
-        """一键非阻塞速度阶跃自测：清缓存 -> 速度模式阶跃给定 -> 550 ms 后自动评估指标 -> 安全归零。"""
+        """一键非阻塞速度阶跃自测：清缓存 -> 速度模式阶跃给定 -> 520 ms 后自动评估指标 -> 安全归零。"""
         if not self.session.is_connected or self.session.client is None:
             self.lbl_dsp_result.setText("⚠ 请先连接驱动板或虚拟仿真后端再执行一键阶跃自测。")
             return
-        if self._step_test_active:
+        if self._step_test_active or self._bode_active:
             return
         target = self.step_target_spin.value()
         if abs(target) < 0.5:
@@ -367,7 +644,6 @@ class ScopeTab(QWidget):
         if self._paused:
             self.btn_pause.setChecked(False)
         self.clear_buffers()
-        # 自动选中转速通道（VOFA 模式为 CH3，KPCD 模式为 CH2）
         spd_ch = 3 if self.src_combo.currentData() == "vofa" else 2
         self.dsp_ch_combo.setCurrentIndex(spd_ch)
         self.step_ref_line.setPos(target)
@@ -378,7 +654,7 @@ class ScopeTab(QWidget):
             self.session.client.write_register("tgt_speed", 0)
             self.lbl_dsp_result.setText(f"▶ 正在执行速度阶跃自测 (0 → {target:+.1f} rad/s)...")
         except Exception as exc:
-            self._abort_auto_step()
+            self._abort_all_active_tests()
             self.session.errorOccurred.emit(f"阶跃自测启动失败: {exc}")
             return
 
@@ -390,7 +666,7 @@ class ScopeTab(QWidget):
         try:
             self.session.client.write_register("tgt_speed", int(round(target * RAD_TO_COUNTS)))
         except Exception as exc:
-            self._abort_auto_step()
+            self._abort_all_active_tests()
             self.session.errorOccurred.emit(f"阶跃给定下发失败: {exc}")
             return
         QTimer.singleShot(520, self._finish_auto_step)
@@ -407,9 +683,98 @@ class ScopeTab(QWidget):
             except Exception:
                 pass
 
-    def _abort_auto_step(self) -> None:
+    # ==================== 一键闭环扫频测实测 Bode ====================
+
+    def start_closed_loop_bode_sweep(self, *, duration_s: float = 2.2) -> None:
+        """执行 50 Hz 同步 Chirp 速度闭环扫频，实时采集 (u_ref, y_fbk) 并估算 -3 dB 闭环带宽。"""
+        if not self.session.is_connected or self.session.client is None:
+            self.lbl_bode_result.setText("⚠ 请先连接驱动板或虚拟仿真后端再执行扫频测 Bode。")
+            return
+        if self._bode_active or self._step_test_active:
+            return
+
+        self._bode_active = True
+        self._bode_duration_s = max(0.8, float(duration_s))
+        self._bode_cur_u = 0.0
+        self._bode_vofa_fed = False
+        self._bode_u_buf = []
+        self._bode_y_buf = []
+        self._bode_t0 = time.monotonic()
+        self.btn_run_bode.setEnabled(False)
+        self.analyzer_tabs.setCurrentIndex(2)
+        try:
+            self.session.client.write_register("state", KPCD_STATE_SPEED)
+        except Exception as exc:
+            self._abort_all_active_tests()
+            self.session.errorOccurred.emit(f"扫频模式切入失败: {exc}")
+            return
+
+        self.lbl_bode_result.setText(
+            f"▶ 扫频采集中 ({self.bode_f0_spin.value():.1f} → {self.bode_f1_spin.value():.1f} Hz, {self._bode_duration_s:.1f}s)..."
+        )
+        self._bode_timer.start()
+
+    def _on_bode_tick(self) -> None:
+        if not self._bode_active or self.session.client is None or not self.session.is_connected:
+            self._abort_all_active_tests()
+            return
+        elapsed = time.monotonic() - self._bode_t0
+        if elapsed >= self._bode_duration_s:
+            self._finish_bode_sweep()
+            return
+
+        cfg = SignalGenConfig(
+            waveform="chirp",
+            amplitude=self.bode_amp_spin.value(),
+            offset=0.0,
+            freq_hz=self.bode_f0_spin.value(),
+            chirp_end_hz=self.bode_f1_spin.value(),
+            chirp_duration_s=self._bode_duration_s,
+            clamp_abs=100.0,
+        )
+        u_cmd, _ = eval_signal_sample(cfg, elapsed)
+        self._bode_cur_u = u_cmd
+        try:
+            self.session.client.write_register("tgt_speed", int(round(u_cmd * RAD_TO_COUNTS)), no_reply=True)
+        except Exception:
+            pass
+        if not self._bode_vofa_fed:
+            self._bode_u_buf.append(u_cmd)
+            self._bode_y_buf.append(self._bode_last_speed)
+
+    def _finish_bode_sweep(self) -> None:
+        self._bode_timer.stop()
+        self._bode_active = False
+        self.btn_run_bode.setEnabled(True)
+        if self.session.client is not None and self.session.is_connected:
+            try:
+                self.session.client.write_register("tgt_speed", 0, no_reply=True)
+            except Exception:
+                pass
+
+        fs_est = len(self._bode_u_buf) / max(self._bode_duration_s, 0.1)
+        res = compute_empirical_bode(
+            self._bode_u_buf,
+            self._bode_y_buf,
+            fs_hz=fs_est,
+            f_min_hz=self.bode_f0_spin.value(),
+            f_max_hz=self.bode_f1_spin.value(),
+        )
+        self.bode_mag_curve.setData(res.freqs_hz, res.mag_db)
+        self.bode_phase_curve.setData(res.freqs_hz, res.phase_deg)
+        self.bode_3db_line.setPos(res.dc_gain_db - 3.0)
+        bw_txt = f"{res.bandwidth_3db_hz:.2f} Hz" if res.bandwidth_3db_hz is not None else f">{self.bode_f1_spin.value():.1f} Hz"
+        coh_avg = float(np.mean(res.coherence)) if res.coherence.size else 0.0
+        self.lbl_bode_result.setText(
+            f"✅ 实测完成 ({len(self._bode_u_buf)} pts) → -3dB 带宽={bw_txt} | 谐振峰 Mr={res.peak_db:+.2f} dB @{res.peak_freq_hz:.1f}Hz | 相干={coh_avg:.2f}"
+        )
+
+    def _abort_all_active_tests(self) -> None:
         self._step_test_active = False
         self.btn_auto_step.setEnabled(True)
+        self._bode_timer.stop()
+        self._bode_active = False
+        self.btn_run_bode.setEnabled(True)
 
     def _export_csv(self) -> None:
         if not self._t_buf:

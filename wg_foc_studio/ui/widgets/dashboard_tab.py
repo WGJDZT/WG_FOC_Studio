@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -60,6 +60,8 @@ def _make_kpi_card(title: str, init_val: str = "--", accent: str = "#38BDF8") ->
 
 class DashboardTab(QWidget):
     """面向现场操作与研发激励验证的主控仪表盘（含实时扫频激励与 DRV8323RS 位级诊断）。"""
+
+    exportReportRequested = Signal()
 
     def __init__(self, session: StudioSession, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -170,14 +172,19 @@ class DashboardTab(QWidget):
         self.iq_ff_spin.setSingleStep(0.1)
         aux_row.addWidget(self.iq_ff_spin)
 
-        self.btn_set_zero = QPushButton("设当前位置为零点 (0x80)")
+        self.btn_set_zero = QPushButton("设为零点 (0x80)")
         self.btn_set_zero.clicked.connect(self._on_set_zero)
         aux_row.addWidget(self.btn_set_zero)
 
-        self.btn_save_flash = QPushButton("保存配置至 A/B Flash")
+        self.btn_save_flash = QPushButton("保存至 Flash")
         self.btn_save_flash.setObjectName("warnBtn")
         self.btn_save_flash.clicked.connect(self._on_save_flash)
         aux_row.addWidget(self.btn_save_flash)
+
+        self.btn_export_report = QPushButton("导出验收报告 HTML")
+        self.btn_export_report.setObjectName("primaryBtn")
+        self.btn_export_report.clicked.connect(lambda _=False: self.exportReportRequested.emit())
+        aux_row.addWidget(self.btn_export_report)
         ctrl_lay.addLayout(aux_row)
 
         # ---- 实时闭环激励与扫频信号发生器（研发调参 & 谐振扫频利器） ----

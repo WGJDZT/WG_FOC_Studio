@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -25,7 +26,8 @@ from PySide6.QtWidgets import (
 
 from wg_foc_studio import __version__
 from wg_foc_studio.config import StudioSettings, load_studio_settings, save_studio_settings
-from wg_foc_studio.protocol import BlackboxCapture
+from wg_foc_studio.protocol import KPCD_REGISTERS, BlackboxCapture
+from wg_foc_studio.reports import save_commissioning_report
 from wg_foc_studio.transport import DiscoveredDevice, list_serial_ports
 from wg_foc_studio.ui.session_controller import SessionLinkHealth, StudioSession
 from wg_foc_studio.ui.widgets.blackbox_tab import BlackboxTab
@@ -81,7 +83,8 @@ class MainWindow(QMainWindow):
 
         tb.addWidget(QLabel("模式:"))
         self.conn_mode_combo = QComboBox()
-        self.conn_mode_combo.addItem("虚拟 CDFOC 仿真", "sim")
+        self.conn_mode_combo.addItem("虚拟单轴 CDFOC", "sim")
+        self.conn_mode_combo.addItem("虚拟 3 轴 RS-485", "sim_multi")
         self.conn_mode_combo.addItem("串口 / RS-485", "serial")
         self.conn_mode_combo.currentIndexChanged.connect(self._on_conn_mode_changed)
         tb.addWidget(self.conn_mode_combo)
@@ -210,6 +213,7 @@ class MainWindow(QMainWindow):
         self.session.errorOccurred.connect(self._on_error)
         self.session.blackboxCaptured.connect(self._on_blackbox_captured)
         self.scope_tab.applyNotchFrequencyRequested.connect(self._on_apply_notch_from_scope)
+        self.dashboard_tab.exportReportRequested.connect(lambda: self.export_commissioning_report())
 
     def _restore_user_settings(self) -> None:
         cfg = load_studio_settings(self._settings_path)
@@ -265,7 +269,7 @@ class MainWindow(QMainWindow):
     def _on_mac_changed(self, mac: int) -> None:
         self.session.set_target_mac(mac)
         if self.session.is_connected:
-            tag = "[仿真]" if self.session.is_simulated else "[实机]"
+            tag = "[3轴仿真]" if self.session.virtual_bus is not None else ("[仿真]" if self.session.is_simulated else "[实机]")
             self.lbl_conn_badge.setText(f"● 已连接 {tag} 0x{mac:02X}")
 
     def refresh_ports(self) -> None:
@@ -289,10 +293,15 @@ class MainWindow(QMainWindow):
         try:
             if mode == "sim":
                 self.session.connect_virtual(mac=mac)
+            elif mode == "sim_multi":
+                self.mac_spin.blockSignals(True)
+                self.mac_spin.setValue(0x01)
+                self.mac_spin.blockSignals(False)
+                self.session.connect_virtual_multi()
             else:
                 port = str(self.port_combo.currentData() or "")
                 if not port:
-                    self._on_error("未检测到可用串口，请插入 USB-RS485/串口模块后点击【刷新】，或切换至【虚拟 CDFOC 仿真】。")
+                    self._on_error("未检测到可用串口，请插入 USB-RS485/串口模块后点击【刷新】，或切换至虚拟仿真模式。")
                     return
                 baud = int(self.baud_combo.currentData() or 1000000)
                 sport = str(self.scope_port_combo.currentData() or "")
@@ -304,11 +313,13 @@ class MainWindow(QMainWindow):
         if connected:
             self.btn_connect.setText("断开连接")
             self.btn_connect.setObjectName("warnBtn")
-            self.lbl_conn_badge.setText(
-                f"● 已连接 {'[仿真]' if self.session.is_simulated else '[实机]'} 0x{self.mac_spin.value():02X}"
-            )
+            tag = "[3轴仿真]" if self.session.virtual_bus is not None else ("[仿真]" if self.session.is_simulated else "[实机]")
+            self.lbl_conn_badge.setText(f"● 已连接 {tag} 0x{self.mac_spin.value():02X}")
             self.lbl_conn_badge.setStyleSheet("color: #4ADE80; font-weight: 700; padding-right: 12px;")
-            self._discovered_nodes = [DiscoveredDevice(mac=self.mac_spin.value(), info=info)]
+            if self.session.virtual_bus is not None:
+                self._discovered_nodes = self.session.scan_bus()
+            else:
+                self._discovered_nodes = [DiscoveredDevice(mac=self.mac_spin.value(), info=info)]
             self._rebuild_nodes_menu()
             # 连接成功后自动同步一次调参页参数
             self.tuning_tab.read_all_from_device()
@@ -321,6 +332,50 @@ class MainWindow(QMainWindow):
             self.lbl_link_health.setStyleSheet("color: #94A3B8; padding-right: 14px;")
         self.btn_connect.style().unpolish(self.btn_connect)
         self.btn_connect.style().polish(self.btn_connect)
+
+    def export_commissioning_report(self, output_path: Path | None = None) -> Path | None:
+        """采集当前遥测、全量寄存器 Diff、齿槽曲线与最近黑匣子快照，生成单文件 HTML 调试验收报告。"""
+        if output_path is None:
+            path_str, _ = QFileDialog.getSaveFileName(
+                self, "导出 WG_FOC 调试验收报告 (HTML)", "wg_foc_commissioning_report.html", "HTML (*.html)"
+            )
+            if not path_str:
+                return None
+            target = Path(path_str)
+        else:
+            target = Path(output_path)
+
+        live_regs: dict[str, int | float] = {}
+        dft_regs: dict[str, int | float] = {}
+        cur_scale = 10.0 / 32768.0
+        link_stats = None
+        if self.session.client is not None and self.session.is_connected:
+            c = self.session.client
+            try:
+                with self.session.suspend_polling():
+                    cur_scale = c.refresh_cur_scale()
+                    for r in KPCD_REGISTERS:
+                        live_regs[r.name] = c.read_register(r, read_default=False)
+                        dft_regs[r.name] = c.read_register(r, read_default=True)
+                link_stats = c.get_link_stats()
+            except Exception as exc:
+                self._on_error(f"采集报告寄存器快照失败: {exc}")
+
+        lut = self.calib_tab._current_lut or None
+        saved = save_commissioning_report(
+            target,
+            device_info=self.session.device_info,
+            target_mac=self.mac_spin.value(),
+            telemetry=self.dashboard_tab._last_tel,
+            link_stats=link_stats,
+            live_regs=live_regs or None,
+            default_regs=dft_regs or None,
+            cur_scale=cur_scale,
+            anticog_lut=lut,
+            blackbox=self.blackbox_tab._capture,
+        )
+        self.statusBar().showMessage(f"✅ 已导出单文件 HTML 调试验收报告：{saved}", 8000)
+        return saved
 
     def _on_link_health_updated(self, health: SessionLinkHealth) -> None:
         st = health.stats
