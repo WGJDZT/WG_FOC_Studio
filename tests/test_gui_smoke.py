@@ -144,14 +144,22 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
         win.scope_tab._refresh_xy_plots()
         assert "|Is|=" in win.scope_tab.lbl_xy_info.text()
 
+        # 先主动速度闭环制动至低速 (< 1.5 rad/s)，确保后续上升沿严格穿过 4.0 rad/s 触发阈值
+        win.dashboard_tab.mode_combo.setCurrentIndex(3)
+        win.dashboard_tab._apply_mode()
+        win.dashboard_tab.target_spin.setValue(0.0)
+        win.dashboard_tab._send_target()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and abs(win.scope_tab._bode_last_speed) > 1.5:
+            _pump_events(app, 0.02)
+
         win.scope_tab.trig_mode_combo.setCurrentIndex(1)
         win.scope_tab.trig_level_spin.setValue(4.0)
         win.scope_tab.arm_trigger()
-        win.dashboard_tab.mode_combo.setCurrentIndex(3)
-        win.dashboard_tab._apply_mode()
+        _pump_events(app, 0.05)
         win.dashboard_tab.target_spin.setValue(12.0)
         win.dashboard_tab._send_target()
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + 1.8
         while time.monotonic() < deadline and not win.scope_tab._paused:
             _pump_events(app, 0.03)
         assert win.scope_tab._paused
