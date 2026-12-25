@@ -7,7 +7,27 @@
 
 面向 **[WG_FOC](https://github.com/WGJDZT/WG_FOC)** 永磁同步电机（PMSM / BLDC）固件框架的高效率桌面调试上位机与无界面自动化测试 SDK。
 
-从设计之初即同时兼顾 **现场使用者（开箱即用、零门槛调机与安全排障）** 与 **固件/算法开发者（协议底层透视、离线 DARE/极零点/ADRC 整定、自动化产测宏与 Python SDK 扩展）** 双重视角，并内置 **200 Hz 高保真虚拟 CDFOC v4.3.1 + PMSM 仿真后端**——无需上电接板，即可零风险体验全部 9 大模块。
+从设计之初即同时兼顾 **现场使用者（开箱即用、零门槛调机与安全排障）** 与 **固件/算法开发者（协议底层透视、离线 DARE/极零点/ADRC 整定、闭环扫频实测 Bode、自动化产测宏与 Python SDK/CLI 扩展）** 双重视角，并内置 **单轴与 3 轴共享虚拟 RS-485 200 Hz PMSM 仿真后端**——无需上电接板，即可零风险体验全部 9 大模块。
+
+---
+
+## 界面实拍预览
+
+> 以下全部截图均由 [`scripts/capture_screenshots.py`](scripts/capture_screenshots.py) 直接在真实 Qt 界面运行态离屏渲染生成。
+
+### 总控仪表盘（3 轴总线快切 · 6 路 KPI · 扫频激励发生器 · DRV8323RS 位级解码 · 实时 RTT 状态栏）
+
+![WG_FOC Studio 总控仪表盘](docs/images/01_dashboard.png)
+
+### 核心调试与分析页签全景
+
+| 高速示波器 & 一键闭环扫频实测 Bode（-3 dB 带宽 / 相干度） | 示波器 dq 电流矢量限幅圆 & 线性霍尔 Clarke α-β 圆度相平面 |
+| :---: | :---: |
+| ![闭环扫频实测 Bode](docs/images/02_scope_bode.png) | ![dq 矢量圆与霍尔相平面](docs/images/03_scope_dq_hall.png) |
+| **多路径调参台（HYBRID_LQR + 离线双精度 SDA DARE 求解）** | **六步上电自校准向导 & 256 点齿槽曲线 / 线性霍尔 ADC** |
+| ![多路径调参台与 DARE 求解](docs/images/04_tuning_lqr.png) | ![六步自校准与齿槽补偿](docs/images/05_calib_anticog.png) |
+| **64 帧故障黑匣子三联同步回放（红触发线 + 青联动游标）** | **KPCD Rev4.4 实时协议抓包仪 & JSON 自动化验收宏台** |
+| ![64 帧故障黑匣子回放](docs/images/06_blackbox_64f.png) | ![协议抓包与自动化宏](docs/images/07_inspector_macro.png) |
 
 ---
 
@@ -191,8 +211,11 @@ WG_FOC_Studio/
 │   ├── analysis/          # DSP（FFT/阶跃）、实时 Chirp 扫频发生器、Welch 实测 Bode、多路径自整定（极零点/SDA DARE/ADRC/陷波）
 │   ├── plugins/           # JSON 自动化测试宏引擎、内置 3 套验收配方与用户宏自动发现/保存
 │   └── ui/                # PySide6 + pyqtgraph 暗色工业主题、非阻塞双线程会话中枢、主窗口与 9 大专业页签
+├── docs/images/           # 上位机 7 大核心功能高清实拍截图（README 展示资源）
 ├── tests/                 # 固件向量、CAN MIT/黑匣子/DSP、进阶特性、Bode/多轴/CLI/报告与无头 Qt GUI 冒烟测试
-├── scripts/build_exe.py   # PyInstaller 一键跨平台打包脚本
+├── scripts/
+│   ├── build_exe.py       # PyInstaller 一键跨平台打包脚本
+│   └── capture_screenshots.py # 离屏自动复现全部 7 张高清界面截图脚本
 ├── .github/workflows/     # GitHub Actions CI（Python 3.10 & 3.12）
 └── pyproject.toml         # PEP 621 项目与依赖配置
 ```
