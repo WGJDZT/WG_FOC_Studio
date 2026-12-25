@@ -1,9 +1,10 @@
-"""PySide6 + pyqtgraph 无头 GUI 冒烟测试（在 QT_QPA_PLATFORM=offscreen 下完整覆盖全部 9 页签）。"""
+"""PySide6 + pyqtgraph 无头 GUI 全链路冒烟测试（覆盖 9 大页签、跨页联动、非阻塞 IAP 与持久化）。"""
 
 from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -20,15 +21,18 @@ def _pump_events(app: QApplication, duration_s: float = 0.08) -> None:
         time.sleep(0.01)
 
 
-def test_mainwindow_all_nine_tabs_offscreen_smoke() -> None:
-    """启动主窗口并逐项驱动 9 大页签、双视角切换、调参计算、IAP 测试镜像与黑匣子捕获。"""
+def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
+    """启动主窗口并全覆盖 9 页签、信号激励、DRV8323 解码、FFT→陷波联动、非阻塞 IAP、黑匣子历史与配置落盘。"""
     app = QApplication.instance() or QApplication([])
     apply_studio_theme(app)
 
-    win = MainWindow(auto_sim=True)
+    cfg_path = tmp_path / "settings.json"
+    macros_dir = tmp_path / "macros"
+
+    win = MainWindow(auto_sim=True, settings_path=cfg_path, macros_dir=macros_dir)
     win.show()
     try:
-        _pump_events(app, 0.20)
+        _pump_events(app, 0.25)
         assert win.session.is_connected
         assert win.session.is_simulated
         assert win.tabs.count() == 9
@@ -36,17 +40,42 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke() -> None:
         # 1. 遍历切换全部 9 个页签，确保渲染无异常
         for idx in range(win.tabs.count()):
             win.tabs.setCurrentIndex(idx)
-            _pump_events(app, 0.03)
+            _pump_events(app, 0.02)
 
-        # 2. 切换【现场使用者精简 (5 页)】与【开发者全功能 (9 页)】视角
+        # 2. 切换【使用者 (5 页)】与【开发者 (9 页)】视角 + 总线节点扫描（无弹窗模式）
         win.view_combo.setCurrentIndex(1)
-        _pump_events(app, 0.03)
+        _pump_events(app, 0.02)
         assert win.tabs.count() == 5
         win.view_combo.setCurrentIndex(0)
-        _pump_events(app, 0.03)
+        _pump_events(app, 0.02)
         assert win.tabs.count() == 9
+        scanned = win._on_scan_bus(show_dialog=False)
+        assert len(scanned) == 1
 
-        # 3. 调参台：依次测试 3 种编译路径视图 + 极零点 / LQR DARE / ADRC / 陷波 Bode
+        # 3. 仪表盘：DRV8323RS 位级解码 + 实时信号发生器启动与急停联动中止
+        win.dashboard_tab.decode_drv8323_inputs()
+        assert "DRV8323RS" in win.dashboard_tab.fault_detail.toPlainText()
+        win.dashboard_tab.btn_sig_run.setChecked(True)
+        _pump_events(app, 0.12)
+        assert win.dashboard_tab._sig_timer.isActive()
+        win.session.emergency_stop()
+        _pump_events(app, 0.05)
+        assert not win.dashboard_tab._sig_timer.isActive()
+
+        # 4. 示波器：运行 FFT -> 验证“一键填入陷波器”自动跳转至调参台并填充 f0
+        win.dashboard_tab.mode_combo.setCurrentIndex(3)
+        win.dashboard_tab._apply_mode()
+        win.dashboard_tab.target_spin.setValue(14.0)
+        win.dashboard_tab._send_target()
+        _pump_events(app, 0.30)
+        win.scope_tab.run_fft_analysis()
+        if win.scope_tab.btn_apply_notch.isEnabled():
+            win.scope_tab._emit_apply_notch()
+            _pump_events(app, 0.03)
+            assert win.tabs.currentWidget() is win.tuning_tab
+            assert win.tuning_tab.calc_tabs.currentIndex() == 1
+
+        # 5. 调参台：依次测试 3 种编译路径视图 + 极零点 / LQR DARE / ADRC / 陷波 Bode
         for p_idx in range(3):
             win.tuning_tab.path_combo.setCurrentIndex(p_idx)
             _pump_events(app, 0.02)
@@ -58,37 +87,58 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke() -> None:
         assert "adrc_b0_ms" in win.tuning_tab.lbl_calc_out.text()
         win.tuning_tab._update_notch_plot()
 
-        # 4. 寄存器表刷新、出厂默认值 Diff & 搜索过滤
+        # 6. 六步自校准：一键顺序执行全部六步引导
+        win.calib_tab.run_all_steps()
+        assert all(b.text() == "已完成" for b in win.calib_tab._step_badges)
+
+        # 7. 寄存器表刷新、出厂默认值 Diff & 搜索过滤
         win.regmap_tab.read_all_registers()
         win.regmap_tab.read_defaults_and_diff()
         win.regmap_tab.search_edit.setText("pid")
         _pump_events(app, 0.03)
         assert win.regmap_tab.table.rowCount() > 0
 
-        # 5. CAN MIT 关节虚拟使能 + 闭环指令
+        # 8. CAN MIT 关节虚拟使能 + 闭环指令
         win.can_mit_tab._send_special("enable")
         win.can_mit_tab._on_tick()
         assert len(win.can_mit_tab.lbl_hex.text()) > 10
         win.can_mit_tab._send_special("disable")
 
-        # 6. IAP 生成 4 KB 测试固件并完整执行 擦除 -> 烧录 -> CRC16 校验
+        # 9. 非阻塞后台 IAP 烧录 4 KB 测试镜像 -> 等待后台线程完成并确认 100% 通过
         win.iap_tab._gen_test_fw()
         win.iap_tab.run_flash_sequence()
-        _pump_events(app, 0.05)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and win.iap_tab.is_flashing:
+            _pump_events(app, 0.03)
+        assert not win.iap_tab.is_flashing
         assert win.iap_tab.progress.value() == 100
+        assert "升级校验通过" in win.iap_tab.log.toPlainText()
 
-        # 7. 模拟注入 DRV8323RS 预驱故障 (bit11) -> 验证 64 帧黑匣子自动捕获并渲染到黑匣子页签
+        # 10. 协议抓包器 & 0x09 调试终端 & 自定义宏保存
+        win.inspector_tab._on_debug_text("FOC_DBG: current loop ready")
+        assert "FOC_DBG" in win.inspector_tab.debug_console.toPlainText()
+        win.inspector_tab._save_current_macro()
+        assert any(macros_dir.glob("*.json"))
+
+        # 11. 模拟注入 DRV8323RS 预驱故障 (bit11) -> 验证 64 帧黑匣子自动捕获 + 点击行青色游标联动
         _pump_events(app, 0.25)
         win.dashboard_tab._inject_sim_fault(1 << 11, "DRV8323RS 预驱故障")
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + 1.8
         while time.monotonic() < deadline and win.blackbox_tab.table.rowCount() < 64:
             _pump_events(app, 0.04)
         assert win.blackbox_tab.table.rowCount() == 64
+        assert win.blackbox_tab.history_count >= 1
+        win.blackbox_tab.table.selectRow(10)
+        _pump_events(app, 0.02)
+        assert win.blackbox_tab._inspect_lines[0].isVisible()
 
-        # 8. 全局急停并断开连接
-        win.session.emergency_stop()
-        _pump_events(app, 0.05)
+        # 12. 确认状态栏收到后台链路健康度更新 (RTT / 轮询 / VOFA+)
+        deadline = time.monotonic() + 0.8
+        while time.monotonic() < deadline and "RTT:" not in win.lbl_link_health.text():
+            _pump_events(app, 0.04)
+        assert "RTT:" in win.lbl_link_health.text()
     finally:
         win.close()
         _pump_events(app, 0.05)
         assert not win.session.is_connected
+        assert cfg_path.is_file()
