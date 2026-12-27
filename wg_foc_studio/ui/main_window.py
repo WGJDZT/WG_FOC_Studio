@@ -27,9 +27,14 @@ from PySide6.QtWidgets import (
 
 from wg_foc_studio import __version__
 from wg_foc_studio.config import StudioSettings, load_studio_settings, save_studio_settings
-from wg_foc_studio.protocol import KPCD_REGISTERS, BlackboxCapture
+from wg_foc_studio.protocol import (
+    KPCD_REGISTERS,
+    BlackboxCapture,
+    DeviceCapability,
+    DiagSnapshot,
+)
 from wg_foc_studio.reports import save_commissioning_report
-from wg_foc_studio.transport import DiscoveredDevice, list_serial_ports
+from wg_foc_studio.transport import DiscoveredDevice, KpcdProtocolError, list_serial_ports
 from wg_foc_studio.ui.icons import make_svg_icon, render_svg_pixmap
 from wg_foc_studio.ui.session_controller import SessionLinkHealth, StudioSession
 from wg_foc_studio.ui.theme import apply_studio_theme
@@ -237,7 +242,7 @@ class MainWindow(QMainWindow):
         self._lbl_side_conn.setStyleSheet("color: #94A3B8; font-size: 11.5px; font-weight: 700;")
         sc_lay.addWidget(self._lbl_side_conn)
 
-        self._lbl_side_hw = QLabel("支持 KPCD Rev4.4 / VOFA+ / CAN")
+        self._lbl_side_hw = QLabel("支持 KPCD Rev4.4 / WG-CDNP v2 / CAN")
         self._lbl_side_hw.setWordWrap(True)
         self._lbl_side_hw.setStyleSheet("color: #64748B; font-size: 10.5px;")
         sc_lay.addWidget(self._lbl_side_hw)
@@ -398,6 +403,8 @@ class MainWindow(QMainWindow):
     def _wire_signals(self) -> None:
         self.tabs.currentChanged.connect(self._sync_sidebar_selection)
         self.session.connectedChanged.connect(self._on_connected_changed)
+        self.session.capabilityUpdated.connect(self._on_capability_updated)
+        self.session.diagUpdated.connect(self._on_diag_updated)
         self.session.linkHealthUpdated.connect(self._on_link_health_updated)
         self.session.statusMessage.connect(lambda m: self.statusBar().showMessage(m, 8000))
         self.session.errorOccurred.connect(self._on_error)
@@ -535,7 +542,8 @@ class MainWindow(QMainWindow):
             )
             self._lbl_side_conn.setText(f"● 在线 {tag} · 0x{mac:02X}")
             self._lbl_side_conn.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 700;")
-            self._lbl_side_hw.setText(info[:52] if info else "CDFOC v4.3.1 驱动器")
+            if self.session.capability is None:
+                self._lbl_side_hw.setText(info[:52] if info else "CDFOC v4.3.1 驱动器")
 
             if self.session.virtual_bus is not None:
                 self._discovered_nodes = self.session.scan_bus()
@@ -559,9 +567,35 @@ class MainWindow(QMainWindow):
             )
             self._lbl_side_conn.setText("● 未连接设备")
             self._lbl_side_conn.setStyleSheet("color: #94A3B8; font-size: 11.5px; font-weight: 700;")
-            self._lbl_side_hw.setText("支持 KPCD Rev4.4 / VOFA+ / CAN")
+            self._lbl_side_hw.setText("支持 KPCD Rev4.4 / WG-CDNP v2 / CAN")
         self.btn_connect.style().unpolish(self.btn_connect)
         self.btn_connect.style().polish(self.btn_connect)
+
+    def _on_capability_updated(self, cap: DeviceCapability | None) -> None:
+        """响应 WG-CDNP v2 端口 0x10 设备能力自发现：自动切换控制路径标签并刷新侧边栏能力徽章。"""
+        self.tuning_tab.apply_capability(cap)
+        if cap is None:
+            return
+        idx = self.tuning_tab.path_combo.findData(cap.ctrl_path_name)
+        if idx >= 0 and self.tuning_tab.path_combo.currentIndex() != idx:
+            self.tuning_tab.path_combo.setCurrentIndex(idx)
+        khz = f"{cap.fast_loop_hz // 1000}kHz" if cap.fast_loop_hz >= 1000 else f"{cap.fast_loop_hz}Hz"
+        s_tag = "Schema ✓" if cap.schema_matches else "Schema ⚠"
+        self._lbl_side_hw.setText(
+            f"WG-CDNP {cap.proto_ver_str} · {cap.ctrl_path_name}\n"
+            f"{cap.precision_label} · {khz} · {s_tag}"
+        )
+
+    def _on_diag_updated(self, diag: DiagSnapshot) -> None:
+        """同步 0x13 实时快环 ISR 耗时至侧边栏在线卡片。"""
+        cap = self.session.capability
+        if cap is None:
+            return
+        khz = f"{cap.fast_loop_hz // 1000}kHz" if cap.fast_loop_hz >= 1000 else f"{cap.fast_loop_hz}Hz"
+        self._lbl_side_hw.setText(
+            f"WG-CDNP {cap.proto_ver_str} · {cap.ctrl_path_name}\n"
+            f"{cap.precision_label} · {khz} · ISR {diag.isr_avg_us}/{diag.isr_max_us}μs"
+        )
 
     def export_commissioning_report(self, output_path: Path | None = None) -> Path | None:
         """采集当前遥测、全量寄存器 Diff、齿槽曲线与最近黑匣子快照，生成单文件 HTML 调试验收报告。"""
@@ -579,19 +613,27 @@ class MainWindow(QMainWindow):
         dft_regs: dict[str, int | float] = {}
         cur_scale = 10.0 / 32768.0
         link_stats = None
+        lut = self.calib_tab._current_lut or None
         if self.session.client is not None and self.session.is_connected:
             c = self.session.client
             try:
                 with self.session.suspend_polling():
                     cur_scale = c.refresh_cur_scale()
                     for r in KPCD_REGISTERS:
-                        live_regs[r.name] = c.read_register(r, read_default=False)
-                        dft_regs[r.name] = c.read_register(r, read_default=True)
+                        try:
+                            live_regs[r.name] = c.read_register(r, read_default=False)
+                            dft_regs[r.name] = c.read_register(r, read_default=True)
+                        except KpcdProtocolError:
+                            continue
+                    if lut is None and self.session.capability is not None:
+                        try:
+                            lut, _ = c.read_anticog_lut()
+                        except Exception:
+                            pass
                 link_stats = c.get_link_stats()
             except Exception as exc:
                 self._on_error(f"采集报告寄存器快照失败: {exc}")
 
-        lut = self.calib_tab._current_lut or None
         saved = save_commissioning_report(
             target,
             device_info=self.session.device_info,
@@ -646,9 +688,12 @@ class MainWindow(QMainWindow):
             try:
                 info = self.session.client.query_info(mac=mac)
                 self.session.client.refresh_cur_scale()
+                cap = self.session.refresh_capability()
                 self.tuning_tab.read_all_from_device()
-                self._lbl_side_hw.setText(info[:52])
-                self.statusBar().showMessage(f"已切换至总线节点 0x{mac:02X} | {info}", 6000)
+                if cap is None:
+                    self._lbl_side_hw.setText(info[:52])
+                cap_txt = f" [{cap.ctrl_path_name}/{cap.precision_label}]" if cap is not None else ""
+                self.statusBar().showMessage(f"已切换至总线节点 0x{mac:02X}{cap_txt} | {info}", 6000)
             except Exception as exc:
                 self._on_error(f"切换节点 0x{mac:02X} 失败: {exc}")
 

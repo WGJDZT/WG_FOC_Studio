@@ -1,12 +1,17 @@
-"""高保真虚拟 CDFOC v4.3.1 + PMSM 仿真驱动后端。
+"""高保真虚拟 CDFOC v4.3.1 + PMSM 仿真驱动后端（完整兼容 KPCD Rev4.4 与 WG-CDNP v2）。
 
 完整复现 WG_FOC 固件外部行为，让用户在无硬件上电时即可体验全部上位机功能：
 1. 完整实现 KPCD Rev4.4 端口 0x01（信息/条件查找）、0x05（全寄存器读写与读出厂默认值）、
    0x06（qxchg 快速通道）、0x08（256 KB 虚拟 IAP Flash 擦写读与流式 CRC16）；
-2. 后台 200 Hz 连续物理仿真（7 极对 PMSM 动力学、电流/速度/位置/S-T 规划/阻抗模式、
-   256 点齿槽纹波与开启 anticog 后的纹波抑制、6 次电谐波脉动、线性霍尔三相正弦 ADC）；
-3. 配套独立虚拟 PB10 DBG_TX 流后端：实时推送 VOFA+ JustFloat 4 通道高速波形，并在触发
-   故障注入时自动录制并吐出与固件 `foc_app_dump_blackbox()` 完全一致的 64 帧 `BB,...` CSV！
+2. 完整实现 WG-CDNP v2 全部 5 个扩展端口与稀疏 SI 寄存器空间 (0x0500..0x073F)：
+   - 0x10 CAPABILITY：32B 设备能力自发现（真实控制路径/编译特征位/Schema 哈希/环路频率）；
+   - 0x11 RPC：异步校准、辨识与黑匣子重装 (REARM_BB)；
+   - 0x12 BLOB：单总线分片拉取 64 帧二进制黑匣子、读写并校 CRC-16 原子提交 256 点齿槽表与 64 点 INL 表；
+   - 0x13 DIAG：32B 实时故障、DRV8323RS SPI 0x00/0x01 故障字、温升降额与快环 ISR 耗时统计；
+   - 0x14 SYNC：多轴目标预装 (ARM_TARGET) 与 0xFF 广播静默齐发 (EXEC_SYNC)；
+3. 后台 200 Hz 连续物理仿真（7 极对 PMSM 动力学、电流/速度/位置/S-T 规划/阻抗模式、
+   256 点齿槽纹波与 anticog 抑制、6 次电谐波与 HPR 抑制、线性霍尔三相正弦 ADC）；
+4. 配套独立虚拟 PB10 DBG_TX 流后端：支持动态通道切换的 VOFA+ JustFloat 4 通道高速波形与 64 帧黑匣子 CSV。
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from wg_foc_studio.protocol import (
     KPCD_IAP_CMD_READ,
     KPCD_IAP_CMD_WRITE,
     KPCD_IAP_CMD_WRITE_NR,
+    KPCD_LEGACY_REGISTERS,
     KPCD_MAC_BROADCAST,
     KPCD_MAC_SLAVE_DEFAULT,
     KPCD_PORT_IAP,
@@ -37,7 +43,6 @@ from wg_foc_studio.protocol import (
     KPCD_REG_CMD_READ_DFT,
     KPCD_REG_CMD_WRITE,
     KPCD_REG_CMD_WRITE_NR,
-    KPCD_REGISTERS,
     KPCD_STATE_CURRENT,
     KPCD_STATE_IDLE,
     KPCD_STATE_IMPEDANCE,
@@ -47,17 +52,130 @@ from wg_foc_studio.protocol import (
     KPCD_STATE_TP_PROFILE,
     RAD_TO_COUNTS,
     REG_BY_NAME,
+    REG_BY_OFFSET,
     REG_MEM_SIZE,
     TWO_PI,
+    WG_BLOB_CMD_COMMIT,
+    WG_BLOB_CMD_INFO,
+    WG_BLOB_CMD_READ,
+    WG_BLOB_CMD_WRITE,
+    WG_BLOB_ID_ANTICOG_LUT,
+    WG_BLOB_ID_BLACKBOX,
+    WG_BLOB_ID_ENC_INL_LUT,
+    WG_CAP_BLACKBOX,
+    WG_CAP_CAN_MIT,
+    WG_CAP_COMP,
+    WG_CAP_CURRENT_LOOP,
+    WG_CAP_DECOUPLING,
+    WG_CAP_ENC_INL,
+    WG_CAP_ENCODER,
+    WG_CAP_FIELD_WEAKENING,
+    WG_CAP_FLOAT,
+    WG_CAP_FLUX_OBS,
+    WG_CAP_FLYING_START,
+    WG_CAP_HARMONIC_PR,
+    WG_CAP_HFI,
+    WG_CAP_LINEAR_HALL,
+    WG_CAP_MOTOR_MODEL,
+    WG_CAP_MTPA,
+    WG_CAP_NOTCH,
+    WG_CAP_NV_LUTS,
+    WG_CAP_REGEN_LIMIT,
+    WG_CAP_RS_TEMP_COMP,
+    WG_CAP_SCOPE,
+    WG_CAP_SMO,
+    WG_CAP_THERMAL_DERATING,
+    WG_CDNP_BLOB_MAX_CHUNK,
+    WG_CDNP_EXT_REG_BASE,
+    WG_CDNP_EXT_REG_END,
+    WG_CDNP_PORT_BLOB,
+    WG_CDNP_PORT_CAPABILITY,
+    WG_CDNP_PORT_DIAG,
+    WG_CDNP_PORT_RPC,
+    WG_CDNP_PORT_SYNC,
+    WG_CDNP_PROTO_VER,
+    WG_CDNP_SCHEMA_HASH,
+    WG_CTRL_PATH_IDS,
+    WG_EXT_REGISTERS,
+    WG_RPC_CMD_ABORT,
+    WG_RPC_CMD_START,
+    WG_RPC_CMD_STATUS,
+    WG_RPC_STATE_DONE,
+    WG_RPC_STATE_IDLE,
+    WG_RPC_TASK_CALIB_COG,
+    WG_RPC_TASK_CALIB_ENC,
+    WG_RPC_TASK_CALIB_FLUX,
+    WG_RPC_TASK_CALIB_INERTIA,
+    WG_RPC_TASK_CALIB_MOTOR,
+    WG_RPC_TASK_CALIB_OFFSET,
+    WG_RPC_TASK_NONE,
+    WG_RPC_TASK_REARM_BB,
+    WG_RPC_TASK_RECALC_LQR,
+    WG_SCOPE_SIG_ELEC_ANGLE,
+    WG_SCOPE_SIG_IA_MEAS,
+    WG_SCOPE_SIG_IB_MEAS,
+    WG_SCOPE_SIG_IBUS_EST,
+    WG_SCOPE_SIG_IC_MEAS,
+    WG_SCOPE_SIG_ID_MEAS,
+    WG_SCOPE_SIG_ID_REF,
+    WG_SCOPE_SIG_IQ_MEAS,
+    WG_SCOPE_SIG_IQ_REF,
+    WG_SCOPE_SIG_MECH_ANGLE,
+    WG_SCOPE_SIG_MECH_SPEED,
+    WG_SCOPE_SIG_POS_ERR,
+    WG_SCOPE_SIG_TEMP_MOTOR,
+    WG_SCOPE_SIG_UD_OUT,
+    WG_SCOPE_SIG_UQ_OUT,
+    WG_SCOPE_SIG_VBUS,
+    WG_SYNC_CMD_ARM_TARGET,
+    WG_SYNC_CMD_DISARM,
+    WG_SYNC_CMD_EXEC_SYNC,
     BlackboxFrame,
+    DeviceCapability,
+    DiagSnapshot,
     KpcdFrame,
     KpcdStreamParser,
     crc16_modbus,
+    encode_capability,
+    encode_diag,
+    pack_blackbox_blob,
     pack_kpcd_frame,
     pack_vofa_justfloat,
 )
 
 from .base import AbstractByteTransport
+
+_SIM_DEFAULT_FEATURES: int = (
+    WG_CAP_FLOAT
+    | WG_CAP_CURRENT_LOOP
+    | WG_CAP_MOTOR_MODEL
+    | WG_CAP_DECOUPLING
+    | WG_CAP_FIELD_WEAKENING
+    | WG_CAP_NOTCH
+    | WG_CAP_HARMONIC_PR
+    | WG_CAP_MTPA
+    | WG_CAP_REGEN_LIMIT
+    | WG_CAP_THERMAL_DERATING
+    | WG_CAP_RS_TEMP_COMP
+    | WG_CAP_COMP
+    | WG_CAP_ENC_INL
+    | WG_CAP_NV_LUTS
+    | WG_CAP_BLACKBOX
+    | WG_CAP_SCOPE
+    | WG_CAP_CAN_MIT
+    | WG_CAP_FLYING_START
+    | WG_CAP_ENCODER
+    | WG_CAP_LINEAR_HALL
+    | WG_CAP_SMO
+    | WG_CAP_FLUX_OBS
+    | WG_CAP_HFI
+)
+
+_SIM_ISR_TIMING_BY_PATH: dict[str, tuple[int, int]] = {
+    "CASCADE_PID": (13, 17),
+    "HYBRID_LQR": (15, 19),
+    "ADRC": (16, 21),
+}
 
 
 class _QueueByteTransport(AbstractByteTransport):
@@ -127,6 +245,8 @@ class VirtualCdfocTransport(AbstractByteTransport):
         self._mac = mac & 0xFF
         self._baud = 1000000
         self._ctrl_path = ctrl_path
+        self._ctrl_path_id = WG_CTRL_PATH_IDS.get(ctrl_path, 1)
+        self._feature_bits = _SIM_DEFAULT_FEATURES
         self._info_str = (
             f"M: cdfoc_v4_sim; HW: v4.3.1; ENC: TLE5014; BUS: CDCTL01A; PATH: {ctrl_path}; SW: WG_FOC"
         )
@@ -136,9 +256,9 @@ class VirtualCdfocTransport(AbstractByteTransport):
         self._rx_queue: queue.Queue[bytes] = queue.Queue()
         self.scope_transport = _QueueByteTransport()
 
-        # 寄存器镜像与出厂默认镜像
+        # 传统 KPCD Rev4.4 平坦寄存器镜像与出厂默认镜像 (0x0000..0x04B3)
         self._dft_mem = bytearray(REG_MEM_SIZE)
-        for rdef in KPCD_REGISTERS:
+        for rdef in KPCD_LEGACY_REGISTERS:
             raw = rdef.encode(rdef.default)
             self._dft_mem[rdef.offset : rdef.offset + rdef.size] = raw
         # 默认 qxchg 映射（与 WG_FOC kpcd_regmap.c k_dft_table 一致）
@@ -149,6 +269,10 @@ class VirtualCdfocTransport(AbstractByteTransport):
         self._mem = bytearray(self._dft_mem)
         self._mem[0x000F] = self._mac
         self._port05_muted = False
+
+        # WG-CDNP v2 稀疏扩展 SI 寄存器存储与出厂默认表 (0x0500..0x073F)
+        self._ext_dfts: dict[int, int | float] = {r.offset: r.default for r in WG_EXT_REGISTERS}
+        self._ext_regs: dict[int, int | float] = dict(self._ext_dfts)
 
         # 256 KB 虚拟 IAP Flash
         self._iap_flash = bytearray(b"\xff" * (256 * 1024))
@@ -164,29 +288,65 @@ class VirtualCdfocTransport(AbstractByteTransport):
         self.inertia_j = 1.6e-4
         self.damping_b = 2.5e-4
         self.vbus = 24.0
+        self.ibus_a = 0.0
+        self.temp_mos = 29.5
         self.temp_motor = 27.5
         self.pos_rad = 0.0
         self.speed_rad_s = 0.0
         self.iq_a = 0.0
         self.id_a = 0.0
+        self.iq_ref_a = 0.0
+        self.id_ref_a = 0.0
         self.ud_v = 0.0
         self.uq_v = 0.0
+        self._pos_err_rad = 0.0
         self._spd_int = 0.0
         self._pos_int = 0.0
         self._tp_pos_rad = 0.0
         self._tp_vel_rad_s = 0.0
         self._fault_mask = 0
+        self._drv8323_reg0 = 0
+        self._drv8323_reg1 = 0
         self._sim_time = 0.0
+        self._isr_avg_us, self._isr_max_us = _SIM_ISR_TIMING_BY_PATH.get(ctrl_path, (14, 19))
 
-        # 256 点模拟齿槽查找表（用于抗齿槽曲线展示）
+        # 256 点模拟齿槽查找表 & 64 点磁编码器单圈非线性 INL 补偿表
         self.anticog_lut: list[int] = [
-            int(round(90.0 * math.sin(14.0 * 2.0 * math.pi * i / 256.0) + 28.0 * math.cos(28.0 * 2.0 * math.pi * i / 256.0)))
+            int(
+                round(
+                    90.0 * math.sin(14.0 * 2.0 * math.pi * i / 256.0)
+                    + 28.0 * math.cos(28.0 * 2.0 * math.pi * i / 256.0)
+                )
+            )
             for i in range(256)
         ]
+        self.enc_inl_lut: list[int] = [
+            int(round(65.0 * math.sin(2.0 * math.pi * i / 64.0) + 22.0 * math.cos(4.0 * math.pi * i / 64.0)))
+            for i in range(64)
+        ]
 
-        # 64 帧循环黑匣子缓冲（触发故障后前 48 帧 + 后 16 帧冻结并吐出 CSV）
+        # 64 帧循环黑匣子缓冲（触发故障后前 48 帧 + 后 16 帧冻结，同时支持 0x12 BLOB 与 PB10 CSV）
         self._bb_ring: deque[BlackboxFrame] = deque(maxlen=64)
+        self._bb_frozen: list[BlackboxFrame] = []
+        self._bb_state = 0  # 0=ARMED, 1=POST_CAPTURE, 2=FROZEN
         self._bb_post_countdown = 0
+
+        # WG-CDNP v2 端口 0x11 RPC / 0x12 BLOB / 0x14 SYNC 状态
+        self._rpc_task_id = WG_RPC_TASK_NONE
+        self._rpc_state = WG_RPC_STATE_IDLE
+        self._rpc_progress = 0
+        self._rpc_err = 0
+        self._rpc_results: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+        self._blob_stage = bytearray(256)
+        self._blob_stage_id = 0
+        self._blob_stage_len = 0
+
+        self._sync_armed = False
+        self._sync_state = KPCD_STATE_IDLE
+        self._sync_target = 0.0
+        self._sync_aux = 0.0
+        self._sync_last_seq = 0
 
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -219,13 +379,29 @@ class VirtualCdfocTransport(AbstractByteTransport):
     def set_baudrate(self, baudrate: int) -> None:
         self._baud = int(baudrate)
 
-    def inject_fault(self, fault_bit_mask: int) -> None:
-        """向虚拟驱动板注入指定 32 位故障（例如 DRV8323RS 预驱故障/过流），自动触发 64 帧黑匣子吐出！"""
+    def inject_fault(
+        self,
+        fault_bit_mask: int,
+        *,
+        drv_reg0: int | None = None,
+        drv_reg1: int | None = None,
+    ) -> None:
+        """向虚拟驱动板注入指定 32 位故障（如 DRV8323RS 预驱故障/过流），自动触发 64 帧黑匣子冻结！"""
         with self._lock:
             self._fault_mask |= fault_bit_mask
+            if fault_bit_mask & (1 << 11):
+                self._drv8323_reg0 = 0x0601 if drv_reg0 is None else (drv_reg0 & 0xFFFF)
+                self._drv8323_reg1 = 0x0040 if drv_reg1 is None else (drv_reg1 & 0xFFFF)
+            elif drv_reg0 is not None or drv_reg1 is not None:
+                if drv_reg0 is not None:
+                    self._drv8323_reg0 = drv_reg0 & 0xFFFF
+                if drv_reg1 is not None:
+                    self._drv8323_reg1 = drv_reg1 & 0xFFFF
             self._sync_error_regs_unlocked()
             self._mem[0x0400] = KPCD_STATE_IDLE
-            self._bb_post_countdown = 16
+            if self._bb_state == 0:
+                self._bb_state = 1
+                self._bb_post_countdown = 16
 
     def _sync_error_regs_unlocked(self) -> None:
         ef = 0
@@ -247,10 +423,25 @@ class VirtualCdfocTransport(AbstractByteTransport):
         self._mem[0x0401] = ef
 
     def _dump_blackbox_to_scope_unlocked(self) -> None:
+        self._bb_frozen = [
+            BlackboxFrame(
+                idx=i,
+                id_a=f.id_a,
+                iq_a=f.iq_a,
+                ud_v=f.ud_v,
+                uq_v=f.uq_v,
+                vbus_v=f.vbus_v,
+                elec_angle_rad=f.elec_angle_rad,
+                mech_speed_rad_s=f.mech_speed_rad_s,
+                fault_flags=f.fault_flags,
+            )
+            for i, f in enumerate(self._bb_ring)
+        ]
+        self._bb_state = 2
         lines = [BB_CSV_HEADER + "\r\n"]
-        for i, f in enumerate(self._bb_ring):
+        for f in self._bb_frozen:
             lines.append(
-                f"BB,{i},{f.id_a:.2f},{f.iq_a:.2f},{f.ud_v:.2f},{f.uq_v:.2f},"
+                f"BB,{f.idx},{f.id_a:.2f},{f.iq_a:.2f},{f.ud_v:.2f},{f.uq_v:.2f},"
                 f"{f.vbus_v:.2f},{f.elec_angle_rad:.2f},{f.mech_speed_rad_s:.2f},"
                 f"0x{f.fault_flags:08X}\r\n"
             )
@@ -271,6 +462,41 @@ class VirtualCdfocTransport(AbstractByteTransport):
             else:
                 next_t = time.monotonic()
 
+    def _sample_scope_sig_unlocked(self, sig_id: int, elec_ang: float, mech_single: float) -> float:
+        if sig_id == WG_SCOPE_SIG_ID_MEAS:
+            return self.id_a
+        if sig_id == WG_SCOPE_SIG_IQ_MEAS:
+            return self.iq_a
+        if sig_id == WG_SCOPE_SIG_ELEC_ANGLE:
+            return elec_ang
+        if sig_id == WG_SCOPE_SIG_MECH_SPEED:
+            return self.speed_rad_s
+        if sig_id == WG_SCOPE_SIG_ID_REF:
+            return self.id_ref_a
+        if sig_id == WG_SCOPE_SIG_IQ_REF:
+            return self.iq_ref_a
+        if sig_id == WG_SCOPE_SIG_UD_OUT:
+            return self.ud_v
+        if sig_id == WG_SCOPE_SIG_UQ_OUT:
+            return self.uq_v
+        if sig_id == WG_SCOPE_SIG_MECH_ANGLE:
+            return mech_single
+        if sig_id == WG_SCOPE_SIG_VBUS:
+            return self.vbus
+        if sig_id == WG_SCOPE_SIG_IBUS_EST:
+            return self.ibus_a
+        if sig_id == WG_SCOPE_SIG_TEMP_MOTOR:
+            return self.temp_motor
+        if sig_id in (WG_SCOPE_SIG_IA_MEAS, WG_SCOPE_SIG_IB_MEAS, WG_SCOPE_SIG_IC_MEAS):
+            c, s = math.cos(elec_ang), math.sin(elec_ang)
+            ia = self.id_a * c - self.iq_a * s
+            ib = -0.5 * ia + 0.8660254 * (self.id_a * s + self.iq_a * c)
+            ic = -(ia + ib)
+            return ia if sig_id == WG_SCOPE_SIG_IA_MEAS else (ib if sig_id == WG_SCOPE_SIG_IB_MEAS else ic)
+        if sig_id == WG_SCOPE_SIG_POS_ERR:
+            return self._pos_err_rad
+        return 0.0
+
     def _step_physics_unlocked(self, dt: float) -> None:
         self._sim_time += dt
         state = self._mem[0x0400]
@@ -285,10 +511,12 @@ class VirtualCdfocTransport(AbstractByteTransport):
         spd_kp = struct.unpack("<f", self._mem[0x01E0:0x01E4])[0]
         spd_ki = struct.unpack("<f", self._mem[0x01E4:0x01E8])[0]
         anticog_en = self._mem[0x00E0] != 0
+        hpr_en = int(self._ext_regs.get(0x05A0, 0)) != 0
 
         iq_ref = 0.0
         id_ref = 0.0
         tp_state = -1
+        self._pos_err_rad = 0.0
 
         if self._fault_mask != 0 or state == KPCD_STATE_IDLE:
             iq_ref = 0.0
@@ -318,7 +546,6 @@ class VirtualCdfocTransport(AbstractByteTransport):
                 tgt_pos = tgt_cnt * COUNTS_TO_RAD
                 v_max = max(0.5, struct.unpack("<I", self._mem[0x0154:0x0158])[0] * COUNTS_TO_RAD)
                 a_max = max(1.0, struct.unpack("<I", self._mem[0x0158:0x015C])[0] * COUNTS_TO_RAD)
-                # 平滑梯形速度规划步进
                 dist = tgt_pos - self._tp_pos_rad
                 stop_v = math.sqrt(2.0 * a_max * abs(dist))
                 v_des = math.copysign(min(v_max, stop_v), dist)
@@ -337,6 +564,7 @@ class VirtualCdfocTransport(AbstractByteTransport):
                 active_pos = tgt_cnt * COUNTS_TO_RAD
                 vel_ff = 0.0
             p_err = max(-100.0, min(100.0, active_pos - self.pos_rad))
+            self._pos_err_rad = p_err
             self._pos_int = max(-20.0, min(20.0, self._pos_int + pos_ki * p_err * dt))
             spd_cmd = pos_kp * p_err + self._pos_int + vel_ff
             s_err = spd_cmd - self.speed_rad_s
@@ -349,17 +577,22 @@ class VirtualCdfocTransport(AbstractByteTransport):
             imp_kp = struct.unpack("<f", self._mem[0x01C4:0x01C8])[0] * cur_scale * RAD_TO_COUNTS
             imp_kd = struct.unpack("<f", self._mem[0x01C8:0x01CC])[0] * cur_scale * RAD_TO_COUNTS
             iq_ff = struct.unpack("<h", self._mem[0x0452:0x0454])[0] * cur_scale
-            iq_ref = imp_kp * (tgt_pos - self.pos_rad) + imp_kd * (tgt_spd - self.speed_rad_s) + iq_ff
+            self._pos_err_rad = tgt_pos - self.pos_rad
+            iq_ref = imp_kp * self._pos_err_rad + imp_kd * (tgt_spd - self.speed_rad_s) + iq_ff
 
         iq_ref = max(cur_min, min(cur_max, iq_ref))
-        # 一阶高带宽电流闭环响应 + 真实 6 次电谐波微小脉动
+        self.iq_ref_a = iq_ref
+        self.id_ref_a = id_ref
+
+        # 一阶高带宽电流闭环响应 + 真实 6 次电谐波微小脉动（开启 HPR 抑制 85%）
         elec_ang = (self.pos_rad * self.pole_pairs) % TWO_PI
-        harm6 = 0.03 * math.sin(6.0 * elec_ang) if state != KPCD_STATE_IDLE else 0.0
+        harm6_amp = 0.0045 if hpr_en else 0.03
+        harm6 = harm6_amp * math.sin(6.0 * elec_ang) if state != KPCD_STATE_IDLE else 0.0
         self.iq_a += (iq_ref + harm6 - self.iq_a) * 0.72
         self.id_a += (id_ref - self.id_a) * 0.72
 
         # 齿槽转矩扰动（启用 anticog 补偿后抑制 88%）
-        cog_torque = (0.014 * math.sin(14.0 * self.pos_rad) + 0.004 * math.cos(28.0 * self.pos_rad))
+        cog_torque = 0.014 * math.sin(14.0 * self.pos_rad) + 0.004 * math.cos(28.0 * self.pos_rad)
         if anticog_en:
             cog_torque *= 0.12
 
@@ -371,9 +604,9 @@ class VirtualCdfocTransport(AbstractByteTransport):
         elec_spd = self.speed_rad_s * self.pole_pairs
         self.ud_v = self.rs * self.id_a - elec_spd * self.ls * self.iq_a
         self.uq_v = self.rs * self.iq_a + elec_spd * (self.ls * self.id_a + self.flux)
-        v_mod = math.hypot(self.ud_v, self.uq_v)
         self.vbus = 24.0 - 0.04 * abs(self.iq_a)
         self.temp_motor += ((26.0 + 1.8 * self.iq_a * self.iq_a) - self.temp_motor) * 0.005
+        self.temp_mos += ((28.0 + 1.2 * self.iq_a * self.iq_a) - self.temp_mos) * 0.008
 
         # 刷新全部只读遥测寄存器
         mech_single = self.pos_rad % TWO_PI
@@ -382,7 +615,7 @@ class VirtualCdfocTransport(AbstractByteTransport):
         bias_pos_cnt = struct.unpack("<i", self._mem[0x00F4:0x00F8])[0]
         meas_spd_cnt = int(round(self.speed_rad_s * RAD_TO_COUNTS))
         elec_cnt = int(round(elec_ang * RAD_TO_COUNTS)) & 0xFFFF
-        ibus_a = (self.ud_v * self.id_a + self.uq_v * self.iq_a) / max(self.vbus, 1.0)
+        self.ibus_a = (self.ud_v * self.id_a + self.uq_v * self.iq_a) / max(self.vbus, 1.0)
 
         # 三相 120° 线性霍尔模拟原始 ADC (中点 2048，幅值 ±1100)
         ha = int(round(2048 + 1100 * math.sin(elec_ang)))
@@ -398,7 +631,7 @@ class VirtualCdfocTransport(AbstractByteTransport):
             0x049C,
             max(-32768, min(32767, int(round(self.iq_a / cur_scale)))),
             max(-32768, min(32767, int(round(self.id_a / cur_scale)))),
-            max(-32768, min(32767, int(round(ibus_a / cur_scale)))),
+            max(-32768, min(32767, int(round(self.ibus_a / cur_scale)))),
             int(round(self.vbus * 10.0)),
             int(round(self.temp_motor * 10.0)),
         )
@@ -412,31 +645,420 @@ class VirtualCdfocTransport(AbstractByteTransport):
         else:
             self._mem[0x0403] &= 0x7F
 
-        # 记录循环黑匣子并推流 VOFA+ 4 通道 (id, iq, elec_angle, mech_speed) + v_mod 额外诊断
-        frame = BlackboxFrame(
-            idx=len(self._bb_ring),
-            id_a=self.id_a,
-            iq_a=self.iq_a,
-            ud_v=self.ud_v,
-            uq_v=self.uq_v,
-            vbus_v=self.vbus,
-            elec_angle_rad=elec_ang,
-            mech_speed_rad_s=self.speed_rad_s,
-            fault_flags=self._fault_mask,
-        )
-        self._bb_ring.append(frame)
-        if self._bb_post_countdown > 0:
-            self._bb_post_countdown -= 1
-            if self._bb_post_countdown == 0:
-                self._dump_blackbox_to_scope_unlocked()
+        # 记录循环黑匣子（未冻结时持续写入）
+        if self._bb_state != 2:
+            frame = BlackboxFrame(
+                idx=len(self._bb_ring),
+                id_a=self.id_a,
+                iq_a=self.iq_a,
+                ud_v=self.ud_v,
+                uq_v=self.uq_v,
+                vbus_v=self.vbus,
+                elec_angle_rad=elec_ang,
+                mech_speed_rad_s=self.speed_rad_s,
+                fault_flags=self._fault_mask,
+            )
+            self._bb_ring.append(frame)
+            if self._bb_post_countdown > 0:
+                self._bb_post_countdown -= 1
+                if self._bb_post_countdown == 0:
+                    self._dump_blackbox_to_scope_unlocked()
 
-        # 向虚拟 PB10 DBG_TX 推送 4 通道 VOFA+ JustFloat（与 foc_app_fast_isr 通道顺序 100% 一致）
-        _ = v_mod
-        self.scope_transport.push_rx(
-            pack_vofa_justfloat((self.id_a, self.iq_a, elec_ang, self.speed_rad_s))
+        # 按动态通道映射 wg_scope_ch_sel 推送 4 通道 VOFA+ JustFloat
+        ch_sel = int(self._ext_regs.get(0x0650, 0x03020100))
+        ch_vals = tuple(
+            self._sample_scope_sig_unlocked((ch_sel >> (8 * i)) & 0xFF, elec_ang, mech_single)
+            for i in range(4)
+        )
+        self.scope_transport.push_rx(pack_vofa_justfloat(ch_vals))
+
+    # ==================== WG-CDNP v2 稀疏扩展 SI 寄存器读写 (0x0500..0x073F) ====================
+
+    def _read_ext_live_val_unlocked(self, offset: int) -> int | float:
+        if offset == 0x0500:
+            return self.pole_pairs
+        if offset == 0x0504:
+            return self.rs
+        if offset == 0x050C:
+            t_ref = float(self._ext_regs.get(0x0508, 25.0))
+            return self.rs * max(0.5, 1.0 + 0.00393 * (self.temp_motor - t_ref))
+        if offset in (0x0510, 0x0514):
+            return self.ls
+        if offset == 0x0518:
+            return self.flux
+        if offset == 0x0528:
+            return self.inertia_j
+        if offset == 0x052C:
+            return self.damping_b
+        if offset == 0x0624:
+            return 1 if self._mem[0x00E0] != 0 else 0
+        if offset == 0x0640:
+            return struct.unpack("<I", self._mem[0x0154:0x0158])[0] * COUNTS_TO_RAD
+        if offset == 0x0644:
+            return struct.unpack("<I", self._mem[0x0158:0x015C])[0] * COUNTS_TO_RAD
+        if offset == 0x0648:
+            return struct.unpack("<I", self._mem[0x015C:0x0160])[0] * COUNTS_TO_RAD
+        # 0x0700..0x073F 连续 64B 全 SI 遥测只读区
+        if offset == 0x0700:
+            return self.id_a
+        if offset == 0x0704:
+            return self.iq_a
+        if offset == 0x0708:
+            return self.id_ref_a
+        if offset == 0x070C:
+            return self.iq_ref_a
+        if offset == 0x0710:
+            return self.ud_v
+        if offset == 0x0714:
+            return self.uq_v
+        if offset == 0x0718:
+            return (self.pos_rad * self.pole_pairs) % TWO_PI
+        if offset == 0x071C:
+            return self.pos_rad % TWO_PI
+        if offset == 0x0720:
+            return int(math.floor(self.pos_rad / TWO_PI))
+        if offset == 0x0724:
+            return self.speed_rad_s
+        if offset == 0x0728:
+            return self.vbus
+        if offset == 0x072C:
+            return self.ibus_a
+        if offset == 0x0730:
+            return self.temp_mos
+        if offset == 0x0734:
+            return self.temp_motor
+        if offset == 0x0738:
+            return self._fault_mask
+        if offset == 0x073C:
+            return self._isr_max_us
+        return self._ext_regs.get(offset, 0)
+
+    def _read_ext_bytes_unlocked(self, offset: int, length: int, *, is_default: bool) -> bytes | None:
+        if offset < WG_CDNP_EXT_REG_BASE or offset + length > WG_CDNP_EXT_REG_END or length <= 0:
+            return None
+        out = bytearray(length)
+        pos = 0
+        while pos < length:
+            cur = offset + pos
+            rdef = REG_BY_OFFSET.get(cur)
+            if rdef is None:
+                out[pos] = 0
+                pos += 1
+                continue
+            if pos + rdef.size > length:
+                return None
+            val = self._ext_dfts[cur] if is_default else self._read_ext_live_val_unlocked(cur)
+            out[pos : pos + rdef.size] = rdef.encode(val)
+            pos += rdef.size
+        return bytes(out)
+
+    def _write_ext_bytes_unlocked(self, offset: int, data: bytes) -> bool:
+        if offset < WG_CDNP_EXT_REG_BASE or offset + len(data) > WG_CDNP_EXT_REG_END or not data:
+            return False
+        pos = 0
+        while pos < len(data):
+            cur = offset + pos
+            rdef = REG_BY_OFFSET.get(cur)
+            if rdef is None or pos + rdef.size > len(data) or rdef.readonly:
+                return False
+            val = rdef.decode(data[pos : pos + rdef.size])
+            self._ext_regs[cur] = val
+            # 与物理模型和传统寄存器镜像双向联动
+            if cur == 0x0500 and int(val) > 0:
+                self.pole_pairs = int(val)
+                self.kt = 1.5 * self.pole_pairs * self.flux
+            elif cur == 0x0504 and float(val) > 1e-6:
+                self.rs = float(val)
+            elif cur in (0x0510, 0x0514) and float(val) > 1e-9:
+                self.ls = float(val)
+            elif cur == 0x0518 and float(val) > 1e-9:
+                self.flux = float(val)
+                self.kt = 1.5 * self.pole_pairs * self.flux
+            elif cur == 0x0528 and float(val) > 1e-9:
+                self.inertia_j = float(val)
+            elif cur == 0x052C and float(val) >= 0.0:
+                self.damping_b = float(val)
+            elif cur == 0x0540 and float(val) > 1.0:
+                omega = TWO_PI * float(val)
+                kp = omega * self.ls
+                ki = omega * self.rs
+                struct.pack_into("<ff", self._mem, 0x0210, kp, ki)
+                struct.pack_into("<ff", self._mem, 0x0240, kp, ki)
+            elif cur == 0x0624:
+                self._mem[0x00E0] = 1 if int(val) else 0
+                if self._mem[0x00E0]:
+                    lut_bytes = bytes((v & 0xFF) for v in self.anticog_lut)
+                    struct.pack_into("<H", self._mem, 0x00E6, crc16_modbus(lut_bytes))
+            elif cur == 0x0628:
+                cur_scale = struct.unpack("<f", self._mem[0x00A4:0x00A8])[0] or DEFAULT_CUR_SCALE
+                cnt = max(0, min(65535, int(round(float(val) / cur_scale))))
+                struct.pack_into("<H", self._mem, 0x00E2, cnt)
+            elif cur == 0x0640 and float(val) > 0.0:
+                struct.pack_into("<I", self._mem, 0x0154, int(round(float(val) * RAD_TO_COUNTS)))
+            elif cur == 0x0644 and float(val) > 0.0:
+                struct.pack_into("<I", self._mem, 0x0158, int(round(float(val) * RAD_TO_COUNTS)))
+            elif cur == 0x0648 and float(val) > 0.0:
+                struct.pack_into("<I", self._mem, 0x015C, int(round(float(val) * RAD_TO_COUNTS)))
+            pos += rdef.size
+        return True
+
+    # ==================== WG-CDNP v2 端口 0x10..0x14 处理器 ====================
+
+    def _build_capability_unlocked(self) -> DeviceCapability:
+        return DeviceCapability(
+            proto_ver=WG_CDNP_PROTO_VER,
+            ctrl_path_id=self._ctrl_path_id,
+            elec_sensor_type=int(self._ext_regs.get(0x0502, 0)),
+            feature_bits=self._feature_bits,
+            schema_hash=WG_CDNP_SCHEMA_HASH,
+            fast_loop_hz=20000,
+            medium_loop_hz=1000,
+            axis_count=1,
+            blackbox_depth=64,
+            anticog_lut_size=len(self.anticog_lut),
+            enc_inl_lut_size=len(self.enc_inl_lut),
+            hw_rev=0x0431,
+            ext_reg_start=WG_CDNP_EXT_REG_BASE,
+            ext_reg_end=WG_CDNP_EXT_REG_END,
         )
 
-    # ==================== 字节收发与 KPCD 从机协议实现 ====================
+    def _build_diag_unlocked(self) -> DiagSnapshot:
+        bb_frames = self._bb_frozen if self._bb_state == 2 else list(self._bb_ring)
+        derate = 1.0 if self.temp_motor < 85.0 else max(0.25, 1.0 - (self.temp_motor - 85.0) / 30.0)
+        return DiagSnapshot(
+            active_faults=self._fault_mask,
+            latched_faults=self._fault_mask,
+            warn_flags=int(self._mem[0x0403]),
+            drv8323_reg0=self._drv8323_reg0,
+            drv8323_reg1=self._drv8323_reg1,
+            fsm_state=3 if self._fault_mask else (2 if self._mem[0x0400] != 0 else 1),
+            ctrl_mode=int(self._mem[0x0400]),
+            bb_state=self._bb_state,
+            bb_valid_frames=len(bb_frames),
+            thermal_derate=derate,
+            isr_avg_us=self._isr_avg_us,
+            isr_max_us=self._isr_max_us,
+            temp_mos_c=self.temp_mos,
+            temp_motor_c=self.temp_motor,
+            sync_armed=self._sync_armed,
+        )
+
+    def _handle_rpc_unlocked(self, f: KpcdFrame) -> None:
+        if not f.payload:
+            return
+        cmd = f.payload[0]
+        if cmd == WG_RPC_CMD_START and len(f.payload) >= 2:
+            task_id = f.payload[1]
+            if task_id == WG_RPC_TASK_REARM_BB:
+                self._bb_frozen.clear()
+                self._bb_state = 0
+                self._bb_post_countdown = 0
+                self._rpc_task_id = task_id
+                self._rpc_state = WG_RPC_STATE_DONE
+                self._rpc_progress = 100
+                self._rpc_err = 0
+                self._rpc_results = (0.0, 0.0, 0.0, 0.0)
+                self._reply(f.src_mac, WG_CDNP_PORT_RPC, f.src_port, bytes((0, task_id)))
+                return
+            if task_id in (
+                WG_RPC_TASK_CALIB_OFFSET,
+                WG_RPC_TASK_CALIB_MOTOR,
+                WG_RPC_TASK_CALIB_ENC,
+                WG_RPC_TASK_CALIB_FLUX,
+                WG_RPC_TASK_CALIB_COG,
+                WG_RPC_TASK_CALIB_INERTIA,
+                WG_RPC_TASK_RECALC_LQR,
+            ):
+                self._rpc_task_id = task_id
+                self._rpc_state = WG_RPC_STATE_DONE
+                self._rpc_progress = 100
+                self._rpc_err = 0
+                if task_id == WG_RPC_TASK_CALIB_OFFSET:
+                    self._rpc_results = (2047.5, 2048.1, 2047.9, 0.0)
+                elif task_id == WG_RPC_TASK_CALIB_MOTOR:
+                    self._rpc_results = (self.rs, self.ls, self.ls, 0.0)
+                elif task_id == WG_RPC_TASK_CALIB_ENC:
+                    struct.pack_into("<H", self._mem, 0x00F2, 12345)
+                    self._rpc_results = (12345 * COUNTS_TO_RAD, 1.0, 0.0, 0.0)
+                elif task_id == WG_RPC_TASK_CALIB_FLUX:
+                    self._rpc_results = (self.flux, self.kt, 0.0, 0.0)
+                elif task_id == WG_RPC_TASK_CALIB_COG:
+                    lut_b = bytes((v & 0xFF) for v in self.anticog_lut)
+                    crc = crc16_modbus(lut_b)
+                    struct.pack_into("<H", self._mem, 0x00E6, crc)
+                    self._mem[0x00E0] = 1
+                    self._ext_regs[0x0624] = 1
+                    self._rpc_results = (float(self._ext_regs.get(0x0628, 0.22)), float(crc), 0.0, 0.0)
+                elif task_id == WG_RPC_TASK_CALIB_INERTIA:
+                    self._rpc_results = (self.inertia_j, self.damping_b, 0.0, 0.0)
+                elif task_id == WG_RPC_TASK_RECALC_LQR:
+                    self._rpc_results = (
+                        float(self._ext_regs.get(0x0544, 6.5)),
+                        float(self._ext_regs.get(0x0548, 0.68)),
+                        float(self._ext_regs.get(0x054C, 4.2)),
+                        self.inertia_j / max(self.kt, 1e-6),
+                    )
+                self._reply(f.src_mac, WG_CDNP_PORT_RPC, f.src_port, bytes((0, task_id)))
+                return
+            self._reply(f.src_mac, WG_CDNP_PORT_RPC, f.src_port, bytes((1, task_id)))
+        elif cmd == WG_RPC_CMD_STATUS:
+            resp = struct.pack(
+                "<BBBBBffff",
+                0,
+                self._rpc_task_id,
+                self._rpc_state,
+                self._rpc_progress,
+                self._rpc_err,
+                *self._rpc_results,
+            )
+            self._reply(f.src_mac, WG_CDNP_PORT_RPC, f.src_port, resp)
+        elif cmd == WG_RPC_CMD_ABORT:
+            self._rpc_state = WG_RPC_STATE_IDLE
+            self._mem[0x0400] = KPCD_STATE_IDLE
+            self._reply(f.src_mac, WG_CDNP_PORT_RPC, f.src_port, b"\x00")
+        else:
+            self._reply(f.src_mac, WG_CDNP_PORT_RPC, f.src_port, b"\x01")
+
+    def _get_blob_bytes_unlocked(self, blob_id: int) -> tuple[bytes, int] | None:
+        if blob_id == WG_BLOB_ID_BLACKBOX:
+            frames = self._bb_frozen if self._bb_state == 2 else list(self._bb_ring)
+            return pack_blackbox_blob(frames), self._bb_state
+        if blob_id == WG_BLOB_ID_ANTICOG_LUT:
+            raw = struct.pack(f"<{len(self.anticog_lut)}b", *self.anticog_lut)
+            return raw, (1 if self._mem[0x00E0] != 0 else 0)
+        if blob_id == WG_BLOB_ID_ENC_INL_LUT:
+            raw = struct.pack(f"<{len(self.enc_inl_lut)}b", *self.enc_inl_lut)
+            return raw, int(self._ext_regs.get(0x062C, 0))
+        return None
+
+    def _handle_blob_unlocked(self, f: KpcdFrame) -> None:
+        if len(f.payload) < 2:
+            return
+        cmd, bid = f.payload[0], f.payload[1]
+        if cmd == WG_BLOB_CMD_INFO:
+            got = self._get_blob_bytes_unlocked(bid)
+            if got is None:
+                self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, b"\x01")
+                return
+            raw, extra = got
+            crc = crc16_modbus(raw) if raw else 0xFFFF
+            resp = struct.pack("<BBIHH", 0, bid, len(raw), crc, extra & 0xFFFF)
+            self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, resp)
+        elif cmd == WG_BLOB_CMD_READ and len(f.payload) >= 5:
+            off, rlen = struct.unpack("<HB", f.payload[2:5])
+            got = self._get_blob_bytes_unlocked(bid)
+            if got is None or rlen == 0 or rlen > WG_CDNP_BLOB_MAX_CHUNK or off + rlen > len(got[0]):
+                self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, b"\x01")
+                return
+            self._reply(
+                f.src_mac,
+                WG_CDNP_PORT_BLOB,
+                f.src_port,
+                struct.pack("<BH", 0, off) + got[0][off : off + rlen],
+            )
+        elif cmd == WG_BLOB_CMD_WRITE and len(f.payload) > 4:
+            off = struct.unpack("<H", f.payload[2:4])[0]
+            chunk = f.payload[4:]
+            limit = 256 if bid == WG_BLOB_ID_ANTICOG_LUT else (64 if bid == WG_BLOB_ID_ENC_INL_LUT else 0)
+            if limit == 0 or off + len(chunk) > limit:
+                self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, b"\x01")
+                return
+            if self._blob_stage_id != bid:
+                self._blob_stage[:] = b"\x00" * len(self._blob_stage)
+                self._blob_stage_id = bid
+                self._blob_stage_len = 0
+            self._blob_stage[off : off + len(chunk)] = chunk
+            self._blob_stage_len = max(self._blob_stage_len, off + len(chunk))
+            self._reply(
+                f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, struct.pack("<BHH", 0, off, len(chunk))
+            )
+        elif cmd == WG_BLOB_CMD_COMMIT and len(f.payload) >= 4:
+            exp_crc = struct.unpack("<H", f.payload[2:4])[0]
+            if self._blob_stage_id != bid:
+                self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, struct.pack("<BH", 1, 0))
+                return
+            if bid == WG_BLOB_ID_ANTICOG_LUT:
+                raw = bytes(self._blob_stage[:256])
+                act_crc = crc16_modbus(raw)
+                if act_crc != exp_crc:
+                    self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, struct.pack("<BH", 2, act_crc))
+                    return
+                self.anticog_lut = list(struct.unpack("<256b", raw))
+                struct.pack_into("<H", self._mem, 0x00E6, act_crc)
+                if len(f.payload) >= 8:
+                    max_iq = struct.unpack("<f", f.payload[4:8])[0]
+                    self._ext_regs[0x0628] = max_iq
+                    cur_scale = struct.unpack("<f", self._mem[0x00A4:0x00A8])[0] or DEFAULT_CUR_SCALE
+                    struct.pack_into("<H", self._mem, 0x00E2, max(0, min(65535, int(round(max_iq / cur_scale)))))
+                self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, struct.pack("<BH", 0, act_crc))
+                return
+            if bid == WG_BLOB_ID_ENC_INL_LUT:
+                raw = bytes(self._blob_stage[:64])
+                act_crc = crc16_modbus(raw)
+                if act_crc != exp_crc:
+                    self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, struct.pack("<BH", 2, act_crc))
+                    return
+                self.enc_inl_lut = list(struct.unpack("<64b", raw))
+                if len(f.payload) >= 8:
+                    self._ext_regs[0x0630] = struct.unpack("<f", f.payload[4:8])[0]
+                self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, struct.pack("<BH", 0, act_crc))
+                return
+            self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, struct.pack("<BH", 1, 0))
+        else:
+            self._reply(f.src_mac, WG_CDNP_PORT_BLOB, f.src_port, b"\x01")
+
+    def _apply_sync_target_unlocked(self, state: int, target: float, aux: float) -> None:
+        cur_scale = struct.unpack("<f", self._mem[0x00A4:0x00A8])[0] or DEFAULT_CUR_SCALE
+        self._mem[0x0400] = state & 0xFF
+        if state == KPCD_STATE_IDLE:
+            return
+        if state == KPCD_STATE_OPENLOOP_V:
+            vq = max(-32768, min(32767, int(round(target / max(self.vbus, 1.0) * 32768.0))))
+            struct.pack_into("<hh", self._mem, 0x044C, vq, 0)
+        elif state == KPCD_STATE_CURRENT:
+            iq_cnt = max(-32768, min(32767, int(round(target / cur_scale))))
+            struct.pack_into("<h", self._mem, 0x0448, iq_cnt)
+        elif state == KPCD_STATE_SPEED:
+            struct.pack_into("<i", self._mem, 0x0444, int(round(target * RAD_TO_COUNTS)))
+        elif state == KPCD_STATE_POSITION:
+            struct.pack_into("<i", self._mem, 0x0440, int(round(target * RAD_TO_COUNTS)))
+        elif state == KPCD_STATE_TP_PROFILE:
+            struct.pack_into("<i", self._mem, 0x0150, int(round(target * RAD_TO_COUNTS)))
+        elif state == KPCD_STATE_IMPEDANCE:
+            struct.pack_into("<i", self._mem, 0x0440, int(round(target * RAD_TO_COUNTS)))
+            iq_ff = max(-32768, min(32767, int(round(aux / cur_scale))))
+            struct.pack_into("<h", self._mem, 0x0452, iq_ff)
+
+    def _handle_sync_unlocked(self, f: KpcdFrame) -> None:
+        if not f.payload:
+            return
+        is_bcast = f.dst_mac == KPCD_MAC_BROADCAST
+        cmd = f.payload[0]
+        if cmd == WG_SYNC_CMD_ARM_TARGET and len(f.payload) >= 6:
+            self._sync_state = f.payload[1]
+            self._sync_target = struct.unpack("<f", f.payload[2:6])[0]
+            self._sync_aux = struct.unpack("<f", f.payload[6:10])[0] if len(f.payload) >= 10 else 0.0
+            self._sync_armed = True
+            if not is_bcast:
+                self._reply(f.src_mac, WG_CDNP_PORT_SYNC, f.src_port, bytes((0, 1)))
+        elif cmd == WG_SYNC_CMD_EXEC_SYNC:
+            seq = struct.unpack("<H", f.payload[1:3])[0] if len(f.payload) >= 3 else 0
+            executed = 0
+            if self._sync_armed:
+                self._sync_armed = False
+                self._sync_last_seq = seq
+                self._apply_sync_target_unlocked(self._sync_state, self._sync_target, self._sync_aux)
+                executed = 1
+            if not is_bcast:
+                self._reply(f.src_mac, WG_CDNP_PORT_SYNC, f.src_port, struct.pack("<BBH", 0, executed, seq))
+        elif cmd == WG_SYNC_CMD_DISARM:
+            self._sync_armed = False
+            if not is_bcast:
+                self._reply(f.src_mac, WG_CDNP_PORT_SYNC, f.src_port, b"\x00")
+        elif not is_bcast:
+            self._reply(f.src_mac, WG_CDNP_PORT_SYNC, f.src_port, b"\x01")
+
+    # ==================== 字节收发与 KPCD/WG-CDNP 从机协议分发 ====================
 
     def write(self, data: bytes) -> int:
         if not self._open:
@@ -500,7 +1122,19 @@ class VirtualCdfocTransport(AbstractByteTransport):
             off = struct.unpack("<H", f.payload[1:3])[0]
             if sub in (KPCD_REG_CMD_READ, KPCD_REG_CMD_READ_DFT) and len(f.payload) >= 4:
                 rlen = f.payload[3]
-                if off + rlen > REG_MEM_SIZE or rlen > 250:
+                if rlen > 250:
+                    self._reply(f.src_mac, KPCD_PORT_REG, f.src_port, bytes((self._ret8(1),)))
+                    return
+                if off >= WG_CDNP_EXT_REG_BASE:
+                    ext_data = self._read_ext_bytes_unlocked(
+                        off, rlen, is_default=(sub == KPCD_REG_CMD_READ_DFT)
+                    )
+                    if ext_data is None:
+                        self._reply(f.src_mac, KPCD_PORT_REG, f.src_port, bytes((self._ret8(1),)))
+                    else:
+                        self._reply(f.src_mac, KPCD_PORT_REG, f.src_port, bytes((self._ret8(0),)) + ext_data)
+                    return
+                if off + rlen > REG_MEM_SIZE:
                     self._reply(f.src_mac, KPCD_PORT_REG, f.src_port, bytes((self._ret8(1),)))
                     return
                 src_mem = self._dft_mem if sub == KPCD_REG_CMD_READ_DFT else self._mem
@@ -513,7 +1147,10 @@ class VirtualCdfocTransport(AbstractByteTransport):
             elif sub in (KPCD_REG_CMD_WRITE, KPCD_REG_CMD_WRITE_NR):
                 wdata = f.payload[3:]
                 err = 0
-                if off + len(wdata) > REG_MEM_SIZE:
+                if off >= WG_CDNP_EXT_REG_BASE:
+                    ok = self._write_ext_bytes_unlocked(off, wdata)
+                    err = 0 if ok else 1
+                elif off + len(wdata) > REG_MEM_SIZE:
                     err = 1
                 elif wdata:
                     self._mem[off : off + len(wdata)] = wdata
@@ -583,6 +1220,31 @@ class VirtualCdfocTransport(AbstractByteTransport):
                 else:
                     self._reply(f.src_mac, KPCD_PORT_IAP, f.src_port, b"\x01")
 
+        elif f.dst_port == WG_CDNP_PORT_CAPABILITY:
+            self._reply(
+                f.src_mac,
+                WG_CDNP_PORT_CAPABILITY,
+                f.src_port,
+                encode_capability(self._build_capability_unlocked()),
+            )
+
+        elif f.dst_port == WG_CDNP_PORT_DIAG:
+            self._reply(
+                f.src_mac,
+                WG_CDNP_PORT_DIAG,
+                f.src_port,
+                encode_diag(self._build_diag_unlocked()),
+            )
+
+        elif f.dst_port == WG_CDNP_PORT_RPC:
+            self._handle_rpc_unlocked(f)
+
+        elif f.dst_port == WG_CDNP_PORT_BLOB:
+            self._handle_blob_unlocked(f)
+
+        elif f.dst_port == WG_CDNP_PORT_SYNC:
+            self._handle_sync_unlocked(f)
+
     def _apply_reg_side_effects_unlocked(self, offset: int, length: int) -> None:
         def overlaps(addr: int, size: int) -> bool:
             return offset < (addr + size) and addr < (offset + length)
@@ -597,31 +1259,31 @@ class VirtualCdfocTransport(AbstractByteTransport):
             self.reboot_count += 1
         if overlaps(0x0401, 1) and self._mem[0x0401] == 0:
             self._fault_mask = 0
+            self._drv8323_reg0 = 0
+            self._drv8323_reg1 = 0
             self._mem[0x0402] = 0
         if overlaps(0x03FE, 1):
             cmd = self._mem[0x03FE]
             self._mem[0x03FE] = 0
             if cmd == 0x80:
-                # 设当前机械位置为零点
                 raw_pos_cnt = int(round(self.pos_rad * RAD_TO_COUNTS))
                 struct.pack_into("<i", self._mem, 0x00F4, raw_pos_cnt)
                 struct.pack_into("<i", self._mem, 0x0440, 0)
                 struct.pack_into("<i", self._mem, 0x0150, 0)
                 self._tp_pos_rad = self.pos_rad
             elif cmd == 0x01:
-                # 模拟编码器电角度零偏自校准完成
                 struct.pack_into("<H", self._mem, 0x00F2, 12345)
         if overlaps(0x00E0, 4) and self._mem[0x00E0] != 0:
-            # 生成有效的 256 点齿槽表 CRC16
             lut_bytes = bytes((v & 0xFF) for v in self.anticog_lut)
             struct.pack_into("<H", self._mem, 0x00E6, crc16_modbus(lut_bytes))
             if struct.unpack("<H", self._mem[0x00E2:0x00E4])[0] == 0:
                 struct.pack_into("<H", self._mem, 0x00E2, 220)
         if overlaps(0x00B0, 1) and self._mem[0x00B0] == 0:
-            # 结束线性霍尔量程标定时回填三路典型极值
             struct.pack_into("<HHHHHH", self._mem, 0x00B2, 948, 3148, 952, 3144, 946, 3150)
 
     def get_register_value(self, name: str) -> int | float:
         rdef = REG_BY_NAME[name]
         with self._lock:
+            if rdef.offset >= WG_CDNP_EXT_REG_BASE:
+                return self._read_ext_live_val_unlocked(rdef.offset)
             return rdef.decode(self._mem[rdef.offset : rdef.offset + rdef.size])

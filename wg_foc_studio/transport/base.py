@@ -6,7 +6,7 @@ import struct
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from wg_foc_studio.protocol import (
@@ -20,10 +20,34 @@ from wg_foc_studio.protocol import (
     KPCD_PORT_QXCHG,
     KPCD_PORT_REG,
     REG_BY_NAME,
+    WG_BLOB_ID_ANTICOG_LUT,
+    WG_BLOB_ID_BLACKBOX,
+    WG_BLOB_ID_ENC_INL_LUT,
+    WG_CDNP_BLOB_MAX_CHUNK,
+    WG_CDNP_PORT_BLOB,
+    WG_CDNP_PORT_CAPABILITY,
+    WG_CDNP_PORT_DIAG,
+    WG_CDNP_PORT_RPC,
+    WG_CDNP_PORT_SYNC,
+    WG_RPC_TASK_REARM_BB,
+    WG_SI_TELEMETRY_BASE,
+    WG_SI_TELEMETRY_LEN,
+    BlackboxCapture,
+    BlobInfo,
+    DeviceCapability,
+    DiagSnapshot,
     KpcdFrame,
     KpcdStreamParser,
     RegisterDef,
+    RpcStatus,
+    SiTelemetryBlock,
     TelemetrySnapshot,
+    build_blob_commit,
+    build_blob_info,
+    build_blob_read,
+    build_blob_write,
+    build_capability_request,
+    build_diag_request,
     build_iap_calc_crc,
     build_iap_erase,
     build_iap_read,
@@ -32,9 +56,22 @@ from wg_foc_studio.protocol import (
     build_qxchg_request,
     build_reg_read,
     build_reg_write,
+    build_rpc_abort,
+    build_rpc_start,
+    build_rpc_status,
     build_search_request,
+    build_sync_arm,
+    build_sync_disarm,
+    build_sync_exec,
+    crc16_modbus,
+    decode_blob_info,
+    decode_capability,
+    decode_diag,
     decode_ret8,
+    decode_rpc_status,
     describe_kpcd_frame,
+    parse_blackbox_blob,
+    parse_si_telemetry_block,
     parse_telemetry_block,
 )
 
@@ -474,3 +511,282 @@ class KpcdClient:
         if len(reply.payload) < 3 or reply.payload[0] != 0:
             raise KpcdProtocolError(f"IAP CRC 校验失败 @{addr:#010x}")
         return int(struct.unpack("<H", reply.payload[1:3])[0])
+
+    # ==================== WG-CDNP v2 扩展端口 (0x10..0x14) ====================
+
+    def query_capability(
+        self, *, mac: int | None = None, timeout_s: float | None = None
+    ) -> DeviceCapability:
+        """端口 0x10：查询设备编译期能力自发现快照（控制路径/精度/编译宏位图/Schema哈希）。"""
+        dst = self.target_mac if mac is None else (mac & 0xFF)
+        sp = self._next_src_port()
+        req = build_capability_request(dst_mac=dst, src_mac=self.host_mac, src_port=sp)
+        reply = self._exchange(
+            req,
+            expect_src_port=WG_CDNP_PORT_CAPABILITY,
+            expect_dst_port=sp,
+            expect_mac=dst,
+            timeout_s=timeout_s,
+        )
+        try:
+            return decode_capability(reply.payload)
+        except ValueError as exc:
+            raise KpcdProtocolError(str(exc)) from exc
+
+    def query_diag(
+        self, *, mac: int | None = None, timeout_s: float | None = None
+    ) -> DiagSnapshot:
+        """端口 0x13：查询 32B 实时硬件故障、DRV8323RS SPI 0x00/0x01、温升降额与 ISR 耗时快照。"""
+        dst = self.target_mac if mac is None else (mac & 0xFF)
+        sp = self._next_src_port()
+        req = build_diag_request(dst_mac=dst, src_mac=self.host_mac, src_port=sp)
+        reply = self._exchange(
+            req,
+            expect_src_port=WG_CDNP_PORT_DIAG,
+            expect_dst_port=sp,
+            expect_mac=dst,
+            timeout_s=timeout_s,
+        )
+        try:
+            return decode_diag(reply.payload)
+        except ValueError as exc:
+            raise KpcdProtocolError(str(exc)) from exc
+
+    def read_si_telemetry(self, *, mac: int | None = None) -> SiTelemetryBlock:
+        """单帧连续读取 0x0700..0x073F (64B) 全物理 SI 单位遥测快照（免 cur_scale/counts 换算）。"""
+        raw = self.read_reg_bytes(WG_SI_TELEMETRY_BASE, WG_SI_TELEMETRY_LEN, mac=mac)
+        try:
+            return parse_si_telemetry_block(raw)
+        except ValueError as exc:
+            raise KpcdProtocolError(str(exc)) from exc
+
+    def rpc_start(
+        self, task_id: int, args: bytes = b"", *, mac: int | None = None
+    ) -> None:
+        """端口 0x11：启动板端异步校准、辨识或系统维护任务。"""
+        dst = self.target_mac if mac is None else (mac & 0xFF)
+        sp = self._next_src_port()
+        req = build_rpc_start(dst, task_id, args=args, src_mac=self.host_mac, src_port=sp)
+        reply = self._exchange(
+            req, expect_src_port=WG_CDNP_PORT_RPC, expect_dst_port=sp, expect_mac=dst
+        )
+        if not reply.payload or reply.payload[0] != 0:
+            code = reply.payload[0] if reply.payload else -1
+            raise KpcdProtocolError(f"RPC 启动任务 {task_id} 失败 (err={code})")
+
+    def rpc_status(self, *, mac: int | None = None) -> RpcStatus:
+        """端口 0x11：轮询当前异步任务进度与四路 SI 结果。"""
+        dst = self.target_mac if mac is None else (mac & 0xFF)
+        sp = self._next_src_port()
+        req = build_rpc_status(dst, src_mac=self.host_mac, src_port=sp)
+        reply = self._exchange(
+            req, expect_src_port=WG_CDNP_PORT_RPC, expect_dst_port=sp, expect_mac=dst
+        )
+        try:
+            return decode_rpc_status(reply.payload)
+        except ValueError as exc:
+            raise KpcdProtocolError(str(exc)) from exc
+
+    def rpc_abort(self, *, mac: int | None = None) -> None:
+        """端口 0x11：中止当前运行中的异步任务并安全关断输出。"""
+        dst = self.target_mac if mac is None else (mac & 0xFF)
+        sp = self._next_src_port()
+        req = build_rpc_abort(dst, src_mac=self.host_mac, src_port=sp)
+        reply = self._exchange(
+            req, expect_src_port=WG_CDNP_PORT_RPC, expect_dst_port=sp, expect_mac=dst
+        )
+        if not reply.payload or reply.payload[0] != 0:
+            raise KpcdProtocolError("RPC 中止任务失败")
+
+    def rearm_blackbox(self, *, mac: int | None = None) -> None:
+        """解除 64 帧故障黑匣子冻结并重装待命循环录波。"""
+        self.rpc_start(WG_RPC_TASK_REARM_BB, mac=mac)
+
+    def blob_info(self, blob_id: int, *, mac: int | None = None) -> BlobInfo:
+        """端口 0x12：查询指定大对象 (BLOB) 总字节数与 Modbus CRC-16。"""
+        dst = self.target_mac if mac is None else (mac & 0xFF)
+        sp = self._next_src_port()
+        req = build_blob_info(dst, blob_id, src_mac=self.host_mac, src_port=sp)
+        reply = self._exchange(
+            req, expect_src_port=WG_CDNP_PORT_BLOB, expect_dst_port=sp, expect_mac=dst
+        )
+        try:
+            return decode_blob_info(reply.payload)
+        except ValueError as exc:
+            raise KpcdProtocolError(str(exc)) from exc
+
+    def blob_read_all(
+        self,
+        blob_id: int,
+        *,
+        chunk_size: int = WG_CDNP_BLOB_MAX_CHUNK,
+        verify_crc: bool = True,
+        mac: int | None = None,
+    ) -> tuple[bytes, BlobInfo]:
+        """端口 0x12：分片拉取完整 BLOB 对象并自动校验 Modbus CRC-16。"""
+        dst = self.target_mac if mac is None else (mac & 0xFF)
+        info = self.blob_info(blob_id, mac=dst)
+        if info.total_bytes == 0:
+            return b"", info
+        step = max(1, min(WG_CDNP_BLOB_MAX_CHUNK, int(chunk_size)))
+        buf = bytearray()
+        off = 0
+        while off < info.total_bytes:
+            rlen = min(step, info.total_bytes - off)
+            sp = self._next_src_port()
+            req = build_blob_read(dst, blob_id, off, rlen, src_mac=self.host_mac, src_port=sp)
+            reply = self._exchange(
+                req, expect_src_port=WG_CDNP_PORT_BLOB, expect_dst_port=sp, expect_mac=dst
+            )
+            if len(reply.payload) < 3 + rlen or reply.payload[0] != 0:
+                raise KpcdProtocolError(f"BLOB({blob_id}) 读取分片 @{off} 失败")
+            buf.extend(reply.payload[3 : 3 + rlen])
+            off += rlen
+        raw = bytes(buf)
+        if verify_crc:
+            calc_crc = crc16_modbus(raw)
+            if calc_crc != info.crc16:
+                raise KpcdProtocolError(
+                    f"BLOB({blob_id}) CRC16 不一致: 本地=0x{calc_crc:04X}, 设备=0x{info.crc16:04X}"
+                )
+        return raw, info
+
+    def blob_write_and_commit(
+        self,
+        blob_id: int,
+        data: bytes,
+        *,
+        opt_f32: float | None = None,
+        chunk_size: int = 128,
+        expected_crc16: int | None = None,
+        mac: int | None = None,
+    ) -> int:
+        """端口 0x12：分片写入暂存区并以 Modbus CRC-16 原子提交至固件生效。"""
+        dst = self.target_mac if mac is None else (mac & 0xFF)
+        step = max(1, min(WG_CDNP_BLOB_MAX_CHUNK, int(chunk_size)))
+        for off in range(0, len(data), step):
+            chunk = data[off : off + step]
+            sp = self._next_src_port()
+            req = build_blob_write(dst, blob_id, off, chunk, src_mac=self.host_mac, src_port=sp)
+            reply = self._exchange(
+                req, expect_src_port=WG_CDNP_PORT_BLOB, expect_dst_port=sp, expect_mac=dst
+            )
+            if len(reply.payload) < 5 or reply.payload[0] != 0:
+                raise KpcdProtocolError(f"BLOB({blob_id}) 写入分片 @{off} 失败")
+
+        exp_crc = crc16_modbus(data) if expected_crc16 is None else (expected_crc16 & 0xFFFF)
+        sp = self._next_src_port()
+        req_c = build_blob_commit(
+            dst, blob_id, exp_crc, opt_f32=opt_f32, src_mac=self.host_mac, src_port=sp
+        )
+        reply_c = self._exchange(
+            req_c, expect_src_port=WG_CDNP_PORT_BLOB, expect_dst_port=sp, expect_mac=dst
+        )
+        if len(reply_c.payload) < 3 or reply_c.payload[0] != 0:
+            act_crc = struct.unpack("<H", reply_c.payload[1:3])[0] if len(reply_c.payload) >= 3 else 0
+            err = reply_c.payload[0] if reply_c.payload else -1
+            raise KpcdProtocolError(
+                f"BLOB({blob_id}) COMMIT 失败 (err={err}, exp=0x{exp_crc:04X}, dev=0x{act_crc:04X})"
+            )
+        return int(struct.unpack("<H", reply_c.payload[1:3])[0])
+
+    def read_blackbox_blob(self, *, mac: int | None = None) -> tuple[BlackboxCapture, BlobInfo]:
+        """单根 RS-485/CDBUS 主总线直接拉取 64 帧二进制故障黑匣子（无需接 PB10 串口）。"""
+        raw, info = self.blob_read_all(WG_BLOB_ID_BLACKBOX, mac=mac)
+        return parse_blackbox_blob(raw), info
+
+    def read_anticog_lut(self, *, mac: int | None = None) -> tuple[list[int], int]:
+        """读取固件 256 点有符号 int8 齿槽转矩查找表及其 CRC-16。"""
+        raw, info = self.blob_read_all(WG_BLOB_ID_ANTICOG_LUT, mac=mac)
+        lut = list(struct.unpack(f"<{len(raw)}b", raw))
+        return lut, info.crc16
+
+    def write_anticog_lut(
+        self,
+        lut: Sequence[int],
+        *,
+        max_iq_a: float | None = None,
+        mac: int | None = None,
+    ) -> int:
+        """将 256 点有符号 int8 齿槽转矩查找表分片写入并校 CRC-16 原子装填至固件。"""
+        clamped = [max(-128, min(127, int(v))) for v in lut]
+        raw = struct.pack(f"<{len(clamped)}b", *clamped)
+        return self.blob_write_and_commit(
+            WG_BLOB_ID_ANTICOG_LUT, raw, opt_f32=max_iq_a, mac=mac
+        )
+
+    def read_enc_inl_lut(self, *, mac: int | None = None) -> tuple[list[int], int]:
+        """读取固件 64 点磁编码器单圈 INL 补偿表及其 CRC-16。"""
+        raw, info = self.blob_read_all(WG_BLOB_ID_ENC_INL_LUT, mac=mac)
+        lut = list(struct.unpack(f"<{len(raw)}b", raw))
+        return lut, info.crc16
+
+    def write_enc_inl_lut(
+        self,
+        lut: Sequence[int],
+        *,
+        max_err_rad: float | None = None,
+        mac: int | None = None,
+    ) -> int:
+        """将 64 点磁编码器 INL 查找表分片写入并校 CRC-16 原子装填至固件。"""
+        clamped = [max(-128, min(127, int(v))) for v in lut]
+        raw = struct.pack(f"<{len(clamped)}b", *clamped)
+        return self.blob_write_and_commit(
+            WG_BLOB_ID_ENC_INL_LUT, raw, opt_f32=max_err_rad, mac=mac
+        )
+
+    def sync_arm_target(
+        self,
+        kpcd_state: int,
+        target_si: float,
+        *,
+        aux_si: float | None = None,
+        mac: int | None = None,
+    ) -> bool:
+        """端口 0x14：向目标节点预装运行模式与 SI 物理目标值（等待同步触发脉冲）。"""
+        dst = self.target_mac if mac is None else (mac & 0xFF)
+        sp = self._next_src_port()
+        req = build_sync_arm(
+            dst, kpcd_state, target_si, aux_si=aux_si, src_mac=self.host_mac, src_port=sp
+        )
+        if dst == KPCD_MAC_BROADCAST:
+            self.send_raw_frame(req)
+            return True
+        reply = self._exchange(
+            req, expect_src_port=WG_CDNP_PORT_SYNC, expect_dst_port=sp, expect_mac=dst
+        )
+        if len(reply.payload) < 2 or reply.payload[0] != 0:
+            raise KpcdProtocolError(f"SYNC ARM 失败 (mac=0x{dst:02X})")
+        return bool(reply.payload[1])
+
+    def sync_exec(
+        self, seq: int = 0, *, broadcast: bool = True, mac: int | None = None
+    ) -> bool:
+        """端口 0x14：下发同步执行触发脉冲（默认广播 0xFF 静默齐发全总线已预装轴）。"""
+        dst = KPCD_MAC_BROADCAST if broadcast else (self.target_mac if mac is None else (mac & 0xFF))
+        sp = self._next_src_port()
+        req = build_sync_exec(dst_mac=dst, seq=seq, src_mac=self.host_mac, src_port=sp)
+        if dst == KPCD_MAC_BROADCAST:
+            self.send_raw_frame(req)
+            return True
+        reply = self._exchange(
+            req, expect_src_port=WG_CDNP_PORT_SYNC, expect_dst_port=sp, expect_mac=dst
+        )
+        if len(reply.payload) < 4 or reply.payload[0] != 0:
+            raise KpcdProtocolError(f"SYNC EXEC 失败 (mac=0x{dst:02X})")
+        return bool(reply.payload[1])
+
+    def sync_disarm(self, *, broadcast: bool = False, mac: int | None = None) -> None:
+        """端口 0x14：撤销目标节点的预装同步指令。"""
+        dst = KPCD_MAC_BROADCAST if broadcast else (self.target_mac if mac is None else (mac & 0xFF))
+        sp = self._next_src_port()
+        req = build_sync_disarm(dst_mac=dst, src_mac=self.host_mac, src_port=sp)
+        if dst == KPCD_MAC_BROADCAST:
+            self.send_raw_frame(req)
+            return
+        reply = self._exchange(
+            req, expect_src_port=WG_CDNP_PORT_SYNC, expect_dst_port=sp, expect_mac=dst
+        )
+        if not reply.payload or reply.payload[0] != 0:
+            raise KpcdProtocolError(f"SYNC DISARM 失败 (mac=0x{dst:02X})")
+

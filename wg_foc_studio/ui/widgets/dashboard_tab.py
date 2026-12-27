@@ -31,6 +31,7 @@ from wg_foc_studio.protocol import (
     KPCD_STATE_SPEED,
     KPCD_STATE_TP_PROFILE,
     RAD_TO_COUNTS,
+    DiagSnapshot,
     TelemetrySnapshot,
     decode_drv8323_status,
     decode_kpcd_status_flags,
@@ -52,6 +53,7 @@ class DashboardTab(QWidget):
         super().__init__(parent)
         self.session = session
         self._last_tel: TelemetrySnapshot | None = None
+        self._last_diag_drv: tuple[int, int] = (0, 0)
         self._had_active_fault = False
         self._sig_t0 = 0.0
         self._sig_timer = QTimer(self)
@@ -60,6 +62,7 @@ class DashboardTab(QWidget):
 
         self._build_ui()
         self.session.telemetryUpdated.connect(self.on_telemetry)
+        self.session.diagUpdated.connect(self.on_diag)
         self.session.connectedChanged.connect(self._on_conn_changed)
         self.session.emergencyStopTriggered.connect(self.stop_signal_generator)
 
@@ -588,3 +591,23 @@ class DashboardTab(QWidget):
             if self._had_active_fault:
                 self._had_active_fault = False
                 self.fault_detail.clear()
+
+    def on_diag(self, diag: DiagSnapshot) -> None:
+        """响应 WG-CDNP v2 端口 0x13 硬件诊断快照：自动刷新 DRV8323RS 位级芯片灯阵与 ISR 耗时。"""
+        derate_pct = int(round(diag.thermal_derate * 100.0))
+        bb_tag = f"BB 冻结({diag.bb_valid_frames}帧)" if diag.bb_state == 2 else f"BB {diag.bb_valid_frames}帧"
+        self.s_state.setText(f"ISR {diag.isr_avg_us}/{diag.isr_max_us}μs · {bb_tag} · 降额 {derate_pct}%")
+
+        drv_pair = (diag.drv8323_reg0, diag.drv8323_reg1)
+        if drv_pair != self._last_diag_drv:
+            self._last_diag_drv = drv_pair
+            if diag.drv8323_reg0 or diag.drv8323_reg1:
+                self.drv_r0_edit.setText(f"0x{diag.drv8323_reg0:04X}")
+                self.drv_r1_edit.setText(f"0x{diag.drv8323_reg1:04X}")
+                self.drv_bit_matrix.update_regs(diag.drv8323_reg0, diag.drv8323_reg1)
+                report = decode_drv8323_status(diag.drv8323_reg0, diag.drv8323_reg1).format_report_zh()
+                self.fault_detail.setPlainText(
+                    f"[WG-CDNP 0x13 硬件实时回传 DRV8323RS SPI 状态字]\n{report}"
+                )
+            elif diag.latched_faults == 0:
+                self.drv_bit_matrix.update_regs(0, 0)

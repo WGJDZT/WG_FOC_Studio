@@ -29,14 +29,17 @@ from wg_foc_studio.plugins import MacroRecipe, builtin_macros, run_macro_recipe
 from wg_foc_studio.protocol import (
     KPCD_REGISTERS,
     REG_BY_NAME,
+    WG_CDNP_SCHEMA_HASH,
     crc16_modbus,
     decode_drv8323_status,
+    format_foc_fault_summary,
     format_reg_physical,
 )
 from wg_foc_studio.reports import save_commissioning_report
 from wg_foc_studio.transport import (
     AbstractByteTransport,
     KpcdClient,
+    KpcdProtocolError,
     SerialByteTransport,
     VirtualCdfocTransport,
     VirtualMultiAxisBusTransport,
@@ -210,12 +213,115 @@ def _cmd_drv8323(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cap(args: argparse.Namespace) -> int:
+    with _open_client(args) as (client, _tr):
+        cap = client.query_capability()
+        if args.json:
+            data = asdict(cap)
+            data["ctrl_path_name"] = cap.ctrl_path_name
+            data["precision"] = cap.precision_label
+            data["schema_matches"] = cap.schema_matches
+            data["features"] = cap.enabled_feature_names()
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            match_txt = "匹配" if cap.schema_matches else f"不匹配 (期望 0x{WG_CDNP_SCHEMA_HASH:08X})"
+            print(
+                f"MAC=0x{client.target_mac:02X} | WG-CDNP {cap.proto_ver_str} | HW={cap.hw_rev_str}\n"
+                f"  控制路径: {cap.ctrl_path_name} | 数值内核: {cap.precision_label} | 传感器: {cap.elec_sensor_name}\n"
+                f"  环路频率: 快环 {cap.fast_loop_hz} Hz / 中环 {cap.medium_loop_hz} Hz | 轴数={cap.axis_count}\n"
+                f"  表深度: 黑匣子={cap.blackbox_depth}帧, 齿槽={cap.anticog_lut_size}点, INL={cap.enc_inl_lut_size}点\n"
+                f"  Schema 哈希: 0x{cap.schema_hash:08X} ({match_txt}) | 扩展区 0x{cap.ext_reg_start:04X}..0x{cap.ext_reg_end:04X}\n"
+                f"  已编译特性 ({len(cap.enabled_feature_names())}): {', '.join(cap.enabled_feature_names())}"
+            )
+        return 0
+
+
+def _cmd_diag(args: argparse.Namespace) -> int:
+    with _open_client(args) as (client, _tr):
+        d = client.query_diag()
+        if args.json:
+            data = asdict(d)
+            data["fault_summary"] = format_foc_fault_summary(d.latched_faults)
+            data["bb_state_name"] = d.bb_state_name
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"MAC=0x{client.target_mac:02X} | FSM={d.fsm_state} mode={d.ctrl_mode} | "
+                f"ISR={d.isr_avg_us}μs (峰值 {d.isr_max_us}μs) | 温升降额={d.thermal_derate * 100.0:.1f}%\n"
+                f"  温度: MOS={d.temp_mos_c:.1f}°C / 绕组={d.temp_motor_c:.1f}°C | "
+                f"黑匣子={d.bb_state_name} ({d.bb_valid_frames}帧) | SYNC预装={d.sync_armed}\n"
+                f"  故障: active=0x{d.active_faults:08X} latched=0x{d.latched_faults:08X} "
+                f"({format_foc_fault_summary(d.latched_faults)})"
+            )
+            if d.drv8323_reg0 or d.drv8323_reg1:
+                drv = decode_drv8323_status(d.drv8323_reg0, d.drv8323_reg1)
+                print(drv.format_report_zh())
+            else:
+                print("  DRV8323RS SPI: 0x00=0x0000, 0x01=0x0000 (正常无预驱故障)")
+        return 0
+
+
+def _cmd_blob(args: argparse.Namespace) -> int:
+    with _open_client(args) as (client, _tr):
+        client.query_info()
+        act = args.blob_action
+        if act == "pull-bb":
+            cap, info = client.read_blackbox_blob()
+            if args.output:
+                cap.save_csv(args.output)
+                print(f"✅ 已通过单总线 0x12 BLOB 拉取 {len(cap.frames)} 帧黑匣子 (CRC=0x{info.crc16:04X}) -> {args.output}")
+            else:
+                print(f"黑匣子快照: {len(cap.frames)} 帧, CRC=0x{info.crc16:04X}, 状态={info.extra}")
+                for line in cap.to_csv_lines()[:10]:
+                    print(f"  {line}")
+            return 0
+        if act == "read-cog":
+            lut, crc = client.read_anticog_lut()
+            if args.output:
+                Path(args.output).write_text(json.dumps({"crc16": f"0x{crc:04X}", "lut": lut}, indent=2), encoding="utf-8")
+                print(f"✅ 已拉取 {len(lut)} 点齿槽表 (CRC16=0x{crc:04X}) -> {args.output}")
+            else:
+                print(f"256 点齿槽表: len={len(lut)}, min={min(lut)}, max={max(lut)}, CRC16=0x{crc:04X}")
+            return 0
+        if act == "rearm-bb":
+            client.rearm_blackbox()
+            print("✅ 已通过 0x11 RPC (REARM_BB) 解除黑匣子冻结并重装待命。")
+            return 0
+    return 1
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    pairs: list[tuple[int, float]] = []
+    for item in args.targets.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        mac_s, val_s = item.split(":", 1)
+        pairs.append((_parse_int(mac_s.strip()), float(val_s.strip())))
+    if not pairs:
+        print("请通过 --targets 提供至少一个 MAC:目标值（如 0x01:10.0,0x02:-10.0）。", file=sys.stderr)
+        return 2
+    with _open_client(args) as (client, _tr):
+        for mac, tgt in pairs:
+            client.sync_arm_target(args.state, tgt, mac=mac)
+        client.sync_exec(seq=args.seq, broadcast=not args.unicast, mac=pairs[0][0])
+        mode_txt = "单播" if args.unicast else "0xFF 广播齐发"
+        print(f"✅ 已完成 {len(pairs)} 轴预装并执行同步触发 ({mode_txt}, state={args.state}, seq={args.seq})。")
+        return 0
+
+
 def _cmd_report(args: argparse.Namespace) -> int:
     with _open_client(args) as (client, tr):
         info = client.query_info()
         scale = client.refresh_cur_scale()
-        live = {r.name: client.read_register(r, read_default=False) for r in KPCD_REGISTERS}
-        dfts = {r.name: client.read_register(r, read_default=True) for r in KPCD_REGISTERS}
+        live: dict[str, int | float] = {}
+        dfts: dict[str, int | float] = {}
+        for r in KPCD_REGISTERS:
+            try:
+                live[r.name] = client.read_register(r, read_default=False)
+                dfts[r.name] = client.read_register(r, read_default=True)
+            except KpcdProtocolError:
+                continue
         tel = client.read_telemetry()
 
         macro_reps = []
@@ -224,12 +330,15 @@ def _cmd_report(args: argparse.Namespace) -> int:
                 macro_reps.append(run_macro_recipe(client, rec))
 
         lut = None
-        if isinstance(tr, VirtualCdfocTransport):
-            lut = tr.anticog_lut
-        elif isinstance(tr, VirtualMultiAxisBusTransport):
-            node = tr.get_node(client.target_mac)
-            if node is not None:
-                lut = node.anticog_lut
+        try:
+            lut, _ = client.read_anticog_lut()
+        except Exception:
+            if isinstance(tr, VirtualCdfocTransport):
+                lut = tr.anticog_lut
+            elif isinstance(tr, VirtualMultiAxisBusTransport):
+                node = tr.get_node(client.target_mac)
+                if node is not None:
+                    lut = node.anticog_lut
 
         out = save_commissioning_report(
             args.output,
@@ -250,7 +359,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="wg-foc-cli",
-        description="WG_FOC Studio 无界面产测与运维命令行工具（零 Qt 依赖）",
+        description="WG_FOC Studio 无界面产测与运维命令行工具（零 Qt 依赖，支持 KPCD Rev4.4 & WG-CDNP v2）",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--port", default="", help="串口/RS-485 设备路径（未指定时默认使用 --sim 虚拟仿真）")
@@ -270,11 +379,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp_info = sub.add_parser("info", help="查询目标节点端口 0x01 基础设备信息")
     sp_info.set_defaults(func=_cmd_info)
 
+    sp_cap = sub.add_parser("cap", help="查询 WG-CDNP v2 端口 0x10 设备编译能力与 Schema 哈希")
+    sp_cap.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    sp_cap.set_defaults(func=_cmd_cap)
+
+    sp_diag = sub.add_parser("diag", help="查询 WG-CDNP v2 端口 0x13 实时故障、DRV8323RS 与 ISR 耗时诊断")
+    sp_diag.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    sp_diag.set_defaults(func=_cmd_diag)
+
     sp_tel = sub.add_parser("telemetry", help="读取目标节点实时遥测快照")
     sp_tel.add_argument("--json", action="store_true", help="输出 JSON 格式")
     sp_tel.set_defaults(func=_cmd_telemetry)
 
-    sp_reg = sub.add_parser("reg", help="读写/导出/对比 KPCD 全量寄存器")
+    sp_reg = sub.add_parser("reg", help="读写/导出/对比 KPCD & WG-CDNP 全量寄存器")
     rsub = sp_reg.add_subparsers(dest="reg_action", required=True)
     r_rd = rsub.add_parser("read", help="读取单个寄存器")
     r_rd.add_argument("name", choices=sorted(REG_BY_NAME))
@@ -282,10 +399,26 @@ def build_parser() -> argparse.ArgumentParser:
     r_wr = rsub.add_parser("write", help="写入单个寄存器")
     r_wr.add_argument("name", choices=sorted(REG_BY_NAME))
     r_wr.add_argument("value")
-    r_dp = rsub.add_parser("dump", help="导出全部 70+ 寄存器为 JSON")
+    r_dp = rsub.add_parser("dump", help="导出全部 130+ 寄存器为 JSON")
     r_dp.add_argument("-o", "--output", default="", help="输出 JSON 文件路径（省略则打印到标准输出）")
     rsub.add_parser("diff", help="对比当前值与出厂默认值差异")
     sp_reg.set_defaults(func=_cmd_reg)
+
+    sp_blob = sub.add_parser("blob", help="WG-CDNP v2 端口 0x12 单总线大对象传输（黑匣子/齿槽表）")
+    bsub = sp_blob.add_subparsers(dest="blob_action", required=True)
+    b_bb = bsub.add_parser("pull-bb", help="单总线拉取 64 帧二进制故障黑匣子")
+    b_bb.add_argument("-o", "--output", default="", help="保存为 CSV 文件路径")
+    b_cog = bsub.add_parser("read-cog", help="拉取 256 点齿槽转矩补偿查找表")
+    b_cog.add_argument("-o", "--output", default="", help="保存为 JSON 文件路径")
+    bsub.add_parser("rearm-bb", help="通过 0x11 RPC 重装故障黑匣子待命")
+    sp_blob.set_defaults(func=_cmd_blob)
+
+    sp_sync = sub.add_parser("sync", help="WG-CDNP v2 端口 0x14 多轴预装目标与 0xFF 广播同步齐发")
+    sp_sync.add_argument("--state", type=int, default=3, help="KPCD 目标运行模式 (默认 3=速度闭环)")
+    sp_sync.add_argument("--targets", required=True, help="多轴目标列表，如 0x01:10.0,0x02:-10.0,0x03:5.0")
+    sp_sync.add_argument("--seq", type=int, default=1, help="同步触发序号 (u16)")
+    sp_sync.add_argument("--unicast", action="store_true", help="仅单播触发首个节点而非 0xFF 广播")
+    sp_sync.set_defaults(func=_cmd_sync)
 
     sp_mac = sub.add_parser("macro", help="列出或执行自动化闭环产测宏")
     msub = sp_mac.add_subparsers(dest="macro_action", required=True)

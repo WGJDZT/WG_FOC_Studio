@@ -9,6 +9,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -32,7 +34,15 @@ from wg_foc_studio.analysis import (
     design_lqr_pos,
     design_lqr_speed,
 )
-from wg_foc_studio.protocol import COUNTS_TO_RAD, RAD_TO_COUNTS
+from wg_foc_studio.protocol import (
+    COUNTS_TO_RAD,
+    RAD_TO_COUNTS,
+    WG_CAP_COMP,
+    WG_CAP_HARMONIC_PR,
+    WG_CAP_MOTOR_MODEL,
+    WG_CAP_NOTCH,
+    DeviceCapability,
+)
 from wg_foc_studio.reports import export_foc_config_c_header
 from wg_foc_studio.ui.session_controller import StudioSession
 from wg_foc_studio.ui.theme import make_area_brush, style_plot_widget
@@ -262,10 +272,18 @@ class TuningTab(QWidget):
         fn.addRow("中环采样频率 fs (Hz):", self.n_fs)
         ln.addLayout(fn)
 
+        notch_btns = QHBoxLayout()
+        notch_btns.setSpacing(6)
         btn_notch = QPushButton("刷新二阶陷波器幅频曲线")
         btn_notch.setObjectName("primaryBtn")
         btn_notch.clicked.connect(self._update_notch_plot)
-        ln.addWidget(btn_notch)
+        notch_btns.addWidget(btn_notch, 1)
+
+        self.btn_write_notch = QPushButton("下发至固件陷波器 0 (0x0580)")
+        self.btn_write_notch.setObjectName("successBtn")
+        self.btn_write_notch.clicked.connect(self.write_notch0_to_device)
+        notch_btns.addWidget(self.btn_write_notch, 1)
+        ln.addLayout(notch_btns)
 
         self.notch_plot = pg.PlotWidget()
         style_plot_widget(self.notch_plot, title="二阶机械谐振陷波器幅频特性 |H(jω)| (dB)")
@@ -285,6 +303,114 @@ class TuningTab(QWidget):
         ln.addWidget(self.notch_plot, 1)
         self._update_notch_plot()
         calc_tabs.addTab(w_notch, "机械谐振陷波器预览")
+
+        # Tab C: WG-CDNP v2 高级算法、非线性补偿与电机模型 (0x0500..0x0654)
+        w_wg = QWidget()
+        lw = QVBoxLayout(w_wg)
+        lw.setContentsMargins(10, 8, 10, 8)
+        lw.setSpacing(7)
+
+        self.lbl_wg_cap = QLabel("WG-CDNP v2 高级 SI 寄存器直写（连接支持 WG-CDNP v2 的驱动板后自动识别已编译模块）")
+        self.lbl_wg_cap.setWordWrap(True)
+        self.lbl_wg_cap.setStyleSheet(
+            "background-color: #080E1B; border: 1px solid #1E3252; border-left: 3px solid #10F5A0; "
+            "border-radius: 6px; padding: 6px 9px; color: #A7F3D0; font-size: 11px; font-weight: 600;"
+        )
+        lw.addWidget(self.lbl_wg_cap)
+
+        wg_scroll = QScrollArea()
+        wg_scroll.setWidgetResizable(True)
+        wg_inner = QWidget()
+        wg_lay = QVBoxLayout(wg_inner)
+        wg_lay.setContentsMargins(0, 0, 4, 0)
+        wg_lay.setSpacing(7)
+
+        # C1. 电机模型、调制方式与 S 型加加速度
+        self.g_wg_model = QGroupBox("电机模型切换、SVPWM 调制与 S 型加加速度 (0x0501 / 0x0503 / 0x064C)")
+        gm_wg = QGridLayout(self.g_wg_model)
+        gm_wg.setHorizontalSpacing(10)
+        gm_wg.setVerticalSpacing(6)
+        self.chk_vmodel = QCheckBox("无电流环电压模型前馈 (0x0501)")
+        self.cb_svpwm = QComboBox()
+        self.cb_svpwm.addItem("7段式 (低谐波)", 0)
+        self.cb_svpwm.addItem("5段式 (低损耗)", 1)
+        self.sp_traj_jerk = self._dspin(0.0, 50000.0, 0.0, 1)
+        gm_wg.addWidget(self.chk_vmodel, 0, 0, 1, 2)
+        self._add_pair(gm_wg, 0, 1, "SVPWM 调制", self.cb_svpwm)
+        self._add_pair(gm_wg, 1, 0, "S 型加加速度 J_max (rad/s³)", self.sp_traj_jerk)
+        wg_lay.addWidget(self.g_wg_model)
+
+        # C2. 2 级机械谐振陷波器 + 谐波准比例谐振 HPR
+        self.g_wg_notch = QGroupBox("2 级级联陷波器 && 谐波准比例谐振 HPR (0x0580..0x05AF)")
+        gn_wg = QGridLayout(self.g_wg_notch)
+        gn_wg.setHorizontalSpacing(10)
+        gn_wg.setVerticalSpacing(6)
+        self.chk_notch0 = QCheckBox("启用陷波 0")
+        self.sp_n0_f0 = self._dspin(5.0, 450.0, 120.0, 1)
+        self.sp_n0_q = self._dspin(0.5, 50.0, 4.8, 2)
+        self.chk_notch1 = QCheckBox("启用陷波 1")
+        self.sp_n1_f0 = self._dspin(5.0, 450.0, 240.0, 1)
+        self.sp_n1_q = self._dspin(0.5, 50.0, 5.0, 2)
+        self.chk_hpr = QCheckBox("启用谐波 HPR")
+        self.sp_hpr_ord = QSpinBox()
+        self.sp_hpr_ord.setRange(2, 24)
+        self.sp_hpr_ord.setValue(6)
+        self.sp_hpr_kr = self._dspin(0.0, 20.0, 0.4, 3)
+        self.sp_hpr_wc = self._dspin(1.0, 300.0, 30.0, 1)
+        self.sp_hpr_lim = self._dspin(0.0, 24.0, 2.0, 2)
+
+        gn_wg.addWidget(self.chk_notch0, 0, 0, 1, 2)
+        gn_wg.addWidget(self.chk_notch1, 0, 2, 1, 2)
+        self._add_pair(gn_wg, 1, 0, "陷波0 f0 (Hz)", self.sp_n0_f0)
+        self._add_pair(gn_wg, 1, 1, "陷波1 f0 (Hz)", self.sp_n1_f0)
+        self._add_pair(gn_wg, 2, 0, "陷波0 品质因数 Q", self.sp_n0_q)
+        self._add_pair(gn_wg, 2, 1, "陷波1 品质因数 Q", self.sp_n1_q)
+        gn_wg.addWidget(self.chk_hpr, 3, 0, 1, 2)
+        self._add_pair(gn_wg, 3, 1, "谐波次数 (6/12)", self.sp_hpr_ord)
+        self._add_pair(gn_wg, 4, 0, "HPR 增益 Kr (V/A)", self.sp_hpr_kr)
+        self._add_pair(gn_wg, 4, 1, "HPR 带宽 wc (rad/s)", self.sp_hpr_wc)
+        self._add_pair(gn_wg, 5, 0, "HPR 限幅 (V)", self.sp_hpr_lim)
+        wg_lay.addWidget(self.g_wg_notch)
+
+        # C3. 死区补偿 & 静/动/粘滞摩擦前馈
+        self.g_wg_comp = QGroupBox("逆变器死区 && 静/库仑/粘滞摩擦补偿 (0x0600..0x0623)")
+        gc_wg = QGridLayout(self.g_wg_comp)
+        gc_wg.setHorizontalSpacing(10)
+        gc_wg.setVerticalSpacing(6)
+        self.chk_dt = QCheckBox("启用死区补偿")
+        self.sp_dt_ns = self._dspin(0.0, 5000.0, 500.0, 1)
+        self.sp_dt_th = self._dspin(0.01, 5.0, 0.15, 3)
+        self.chk_fric = QCheckBox("启用摩擦前馈")
+        self.sp_fric_st = self._dspin(0.0, 5.0, 0.0, 3)
+        self.sp_fric_coul = self._dspin(0.0, 5.0, 0.0, 3)
+        self.sp_fric_visc = self._dspin(0.0, 1.0, 0.0, 4)
+
+        gc_wg.addWidget(self.chk_dt, 0, 0, 1, 2)
+        gc_wg.addWidget(self.chk_fric, 0, 2, 1, 2)
+        self._add_pair(gc_wg, 1, 0, "死区时间 (ns)", self.sp_dt_ns)
+        self._add_pair(gc_wg, 1, 1, "静摩擦 I_static (A)", self.sp_fric_st)
+        self._add_pair(gc_wg, 2, 0, "死区过零阈值 (A)", self.sp_dt_th)
+        self._add_pair(gc_wg, 2, 1, "库仑动摩擦 (A)", self.sp_fric_coul)
+        self._add_pair(gc_wg, 3, 1, "粘滞系数 A/(rad/s)", self.sp_fric_visc)
+        wg_lay.addWidget(self.g_wg_comp)
+        wg_lay.addStretch(1)
+
+        wg_scroll.setWidget(wg_inner)
+        lw.addWidget(wg_scroll, 1)
+
+        wg_btns = QHBoxLayout()
+        wg_btns.setSpacing(6)
+        self.btn_wg_read = QPushButton("读取 WG-CDNP 高级参数")
+        self.btn_wg_read.setObjectName("primaryBtn")
+        self.btn_wg_read.clicked.connect(self.read_wg_advanced)
+        self.btn_wg_write = QPushButton("下发 WG-CDNP 高级参数")
+        self.btn_wg_write.setObjectName("successBtn")
+        self.btn_wg_write.clicked.connect(self.write_wg_advanced)
+        wg_btns.addWidget(self.btn_wg_read, 1)
+        wg_btns.addWidget(self.btn_wg_write, 1)
+        lw.addLayout(wg_btns)
+
+        calc_tabs.addTab(w_wg, "高级补偿与模型 (WG-CDNP)")
 
         body.addWidget(calc_tabs, 5)
         root.addLayout(body, 1)
@@ -419,6 +545,126 @@ class TuningTab(QWidget):
             f"已将示波器 FFT 共振峰 f0={f0:.1f} Hz (推荐带宽 {bw:.1f} Hz) 填入机械谐振陷波器预览"
         )
 
+    def apply_capability(self, cap: DeviceCapability | None) -> None:
+        """依据 WG-CDNP v2 端口 0x10 编译特性位图自动适配高级算法控件与提示条。"""
+        if cap is None:
+            self.lbl_wg_cap.setText("未检测到 WG-CDNP v2 扩展端口（传统 KPCD 固件模式，仅开放 0x0000..0x04B4 调参）")
+            self.g_wg_model.setEnabled(True)
+            self.g_wg_notch.setEnabled(True)
+            self.g_wg_comp.setEnabled(True)
+            return
+        feats = cap.enabled_feature_names()
+        s_tag = "Schema 一致 ✓" if cap.schema_matches else "Schema 版本差异 ⚠"
+        self.lbl_wg_cap.setText(
+            f"WG-CDNP {cap.proto_ver_str} · {cap.ctrl_path_name} / {cap.precision_label} · "
+            f"{s_tag} · 已编译 {len(feats)} 项模块"
+        )
+        self.chk_vmodel.setEnabled(cap.has_feature(WG_CAP_MOTOR_MODEL))
+        self.chk_notch0.setEnabled(cap.has_feature(WG_CAP_NOTCH))
+        self.chk_notch1.setEnabled(cap.has_feature(WG_CAP_NOTCH))
+        self.chk_hpr.setEnabled(cap.has_feature(WG_CAP_HARMONIC_PR))
+        self.g_wg_comp.setEnabled(cap.has_feature(WG_CAP_COMP))
+
+    def write_notch0_to_device(self) -> bool:
+        """将当前预览的二阶陷波器参数 (f0, BW -> Q) 一键下发并启用至固件第 1 级陷波器 (0x0580..0x0588)。"""
+        if self.session.client is None or not self.session.is_connected:
+            self.session.errorOccurred.emit("请先连接驱动板或虚拟仿真后端再下发陷波器参数。")
+            return False
+        f0 = self.n_f0.value()
+        q = max(0.5, min(50.0, f0 / max(self.n_bw.value(), 0.5)))
+        c = self.session.client
+        try:
+            with self.session.suspend_polling():
+                c.write_register("wg_notch0_f0_hz", f0)
+                c.write_register("wg_notch0_q", q)
+                c.write_register("wg_notch0_en", 1)
+            self.chk_notch0.setChecked(True)
+            self.sp_n0_f0.setValue(f0)
+            self.sp_n0_q.setValue(q)
+            self.session.statusMessage.emit(f"✅ 已启用固件陷波器 0: f0={f0:.1f} Hz, Q={q:.2f} (0x0580)")
+            return True
+        except Exception as exc:
+            self.session.errorOccurred.emit(f"下发固件陷波器失败: {exc}")
+            return False
+
+    def read_wg_advanced(self) -> bool:
+        """从固件读取 WG-CDNP v2 高级补偿、陷波、HPR、电压模型与 S 型加加速度 SI 寄存器。"""
+        if self.session.client is None or not self.session.is_connected:
+            return False
+        c = self.session.client
+        try:
+            with self.session.suspend_polling():
+                self.chk_vmodel.setChecked(bool(int(c.read_register("wg_use_voltage_model"))))
+                sv = int(c.read_register("wg_svpwm_mode"))
+                self.cb_svpwm.setCurrentIndex(1 if sv == 1 else 0)
+                self.sp_traj_jerk.setValue(float(c.read_register("wg_traj_max_jerk")))
+                self.chk_notch0.setChecked(bool(int(c.read_register("wg_notch0_en"))))
+                self.sp_n0_f0.setValue(float(c.read_register("wg_notch0_f0_hz")))
+                self.sp_n0_q.setValue(float(c.read_register("wg_notch0_q")))
+                self.chk_notch1.setChecked(bool(int(c.read_register("wg_notch1_en"))))
+                self.sp_n1_f0.setValue(float(c.read_register("wg_notch1_f0_hz")))
+                self.sp_n1_q.setValue(float(c.read_register("wg_notch1_q")))
+                self.chk_hpr.setChecked(bool(int(c.read_register("wg_hpr_en"))))
+                self.sp_hpr_ord.setValue(int(c.read_register("wg_hpr_order")))
+                self.sp_hpr_kr.setValue(float(c.read_register("wg_hpr_kr")))
+                self.sp_hpr_wc.setValue(float(c.read_register("wg_hpr_wc_rad_s")))
+                self.sp_hpr_lim.setValue(float(c.read_register("wg_hpr_out_limit_v")))
+                self.chk_dt.setChecked(bool(int(c.read_register("wg_dt_en"))))
+                self.sp_dt_ns.setValue(float(c.read_register("wg_dt_ns")))
+                self.sp_dt_th.setValue(float(c.read_register("wg_dt_cur_th_a")))
+                self.chk_fric.setChecked(bool(int(c.read_register("wg_fric_en"))))
+                self.sp_fric_st.setValue(float(c.read_register("wg_fric_i_static")))
+                self.sp_fric_coul.setValue(float(c.read_register("wg_fric_i_coulomb")))
+                self.sp_fric_visc.setValue(float(c.read_register("wg_fric_k_viscous")))
+                # 同步物理电机模型到右侧计算器输入
+                self.c_rs.setValue(float(c.read_register("wg_rs_nominal")))
+                self.c_ld.setValue(float(c.read_register("wg_ld_h")) * 1e3)
+                self.c_lq.setValue(float(c.read_register("wg_lq_h")) * 1e3)
+                self.c_pp.setValue(float(c.read_register("wg_pole_pairs")))
+                self.c_flux.setValue(float(c.read_register("wg_flux_wb")))
+                self.c_j.setValue(float(c.read_register("wg_inertia_j")))
+                self.c_b.setValue(float(c.read_register("wg_damping_b")))
+            self.session.statusMessage.emit("✅ 已同步 WG-CDNP v2 高级补偿、陷波、HPR 与电机物理模型参数")
+            return True
+        except Exception as exc:
+            self.session.errorOccurred.emit(f"读取 WG-CDNP 高级参数失败: {exc}")
+            return False
+
+    def write_wg_advanced(self) -> bool:
+        """将 WG-CDNP v2 高级补偿、陷波、HPR、电压模型与 S 型加加速度下发至固件立即生效。"""
+        if self.session.client is None or not self.session.is_connected:
+            self.session.errorOccurred.emit("请先连接驱动板再下发高级参数。")
+            return False
+        c = self.session.client
+        try:
+            with self.session.suspend_polling():
+                c.write_register("wg_use_voltage_model", 1 if self.chk_vmodel.isChecked() else 0)
+                c.write_register("wg_svpwm_mode", int(self.cb_svpwm.currentData() or 0))
+                c.write_register("wg_traj_max_jerk", self.sp_traj_jerk.value())
+                c.write_register("wg_notch0_f0_hz", self.sp_n0_f0.value())
+                c.write_register("wg_notch0_q", self.sp_n0_q.value())
+                c.write_register("wg_notch0_en", 1 if self.chk_notch0.isChecked() else 0)
+                c.write_register("wg_notch1_f0_hz", self.sp_n1_f0.value())
+                c.write_register("wg_notch1_q", self.sp_n1_q.value())
+                c.write_register("wg_notch1_en", 1 if self.chk_notch1.isChecked() else 0)
+                c.write_register("wg_hpr_order", self.sp_hpr_ord.value())
+                c.write_register("wg_hpr_kr", self.sp_hpr_kr.value())
+                c.write_register("wg_hpr_wc_rad_s", self.sp_hpr_wc.value())
+                c.write_register("wg_hpr_out_limit_v", self.sp_hpr_lim.value())
+                c.write_register("wg_hpr_en", 1 if self.chk_hpr.isChecked() else 0)
+                c.write_register("wg_dt_ns", self.sp_dt_ns.value())
+                c.write_register("wg_dt_cur_th_a", self.sp_dt_th.value())
+                c.write_register("wg_dt_en", 1 if self.chk_dt.isChecked() else 0)
+                c.write_register("wg_fric_i_static", self.sp_fric_st.value())
+                c.write_register("wg_fric_i_coulomb", self.sp_fric_coul.value())
+                c.write_register("wg_fric_k_viscous", self.sp_fric_visc.value())
+                c.write_register("wg_fric_en", 1 if self.chk_fric.isChecked() else 0)
+            self.session.statusMessage.emit("✅ 已下发全部 WG-CDNP v2 高级补偿与模型参数至驱动板")
+            return True
+        except Exception as exc:
+            self.session.errorOccurred.emit(f"下发 WG-CDNP 高级参数失败: {exc}")
+            return False
+
     def read_all_from_device(self) -> None:
         if self.session.client is None:
             return
@@ -447,7 +693,9 @@ class TuningTab(QWidget):
             self.sp_temp_warn.setValue(float(c.read_register("temp_warn")) * 0.1)
             self.sp_temp_err.setValue(float(c.read_register("temp_err")) * 0.1)
             self.sp_comm_tmo.setValue(float(c.read_register("comm_tmo")))
-            self.session.statusMessage.emit("已从驱动板同步全部控制增益、轨迹与保护参数")
+            if self.session.capability is not None:
+                self.read_wg_advanced()
+            self.session.statusMessage.emit("已从驱动板同步全部控制增益、轨迹、保护与 WG-CDNP 参数")
         except Exception as exc:
             self.session.errorOccurred.emit(f"读取参数失败: {exc}")
 

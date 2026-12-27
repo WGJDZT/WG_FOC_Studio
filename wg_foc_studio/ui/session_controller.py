@@ -13,6 +13,8 @@ from PySide6.QtCore import QObject, Signal
 from wg_foc_studio.protocol import (
     BlackboxCapture,
     BlackboxStreamCollector,
+    DeviceCapability,
+    DiagSnapshot,
     TelemetrySnapshot,
     VofaJustFloatDemuxer,
 )
@@ -39,12 +41,14 @@ class SessionLinkHealth:
 class StudioSession(QObject):
     """全局设备连接与双通道非阻塞数据分发中枢。
 
-    - 主口（KPCD Rev4.4）：独立后台轮询线程以可配频率读取合并遥测，永不阻塞 Qt 主线程
-      （即使实机 RS-485 断线或拔出 USB，界面与急停按钮依旧毫秒级响应）；
+    - 主口（KPCD Rev4.4 + WG-CDNP v2）：独立后台轮询线程以可配频率读取合并遥测与慢周期硬件诊断，
+      永不阻塞 Qt 主线程（即使实机 RS-485 断线或拔出 USB，界面与急停按钮依旧毫秒级响应）；
     - 副口（PB10 DBG_TX）：独立后台线程高速解码 VOFA+ JustFloat 浮点流与穿插的 64 帧黑匣子 CSV。
     """
 
     connectedChanged = Signal(bool, str)
+    capabilityUpdated = Signal(object)  # DeviceCapability | None
+    diagUpdated = Signal(object)  # DiagSnapshot
     telemetryUpdated = Signal(object)  # TelemetrySnapshot
     scopeSamplesBatch = Signal(list)  # list[tuple[float, ...]]
     blackboxCaptured = Signal(object)  # BlackboxCapture
@@ -63,6 +67,8 @@ class StudioSession(QObject):
         self.virtual_sim: VirtualCdfocTransport | None = None
         self.virtual_bus: VirtualMultiAxisBusTransport | None = None
         self.device_info: str = ""
+        self.capability: DeviceCapability | None = None
+        self.last_diag: DiagSnapshot | None = None
 
         # 主口后台非阻塞遥测线程状态
         self._poll_interval_s = 0.04  # 默认 25 Hz
@@ -160,8 +166,24 @@ class StudioSession(QObject):
         except Exception as exc:
             self.device_info = "(未收到端口 0x01 握手，已保持链路打开)"
             self.statusMessage.emit(f"已打开 {self.transport.name}，但握手超时：{exc}")
+        self.refresh_capability()
         self.connectedChanged.emit(True, self.device_info)
         self._start_poller()
+
+    def refresh_capability(self) -> DeviceCapability | None:
+        """向当前目标节点探测 WG-CDNP v2 端口 0x10 能力快照（老版 KPCD 固件静默回退为 None）。"""
+        if self.client is None or not self.is_connected:
+            self.capability = None
+            self.capabilityUpdated.emit(None)
+            return None
+        try:
+            with self.suspend_polling():
+                cap = self.client.query_capability(timeout_s=0.18)
+            self.capability = cap
+        except Exception:
+            self.capability = None
+        self.capabilityUpdated.emit(self.capability)
+        return self.capability
 
     def disconnect(self) -> None:
         self._stop_poller()
@@ -176,6 +198,9 @@ class StudioSession(QObject):
         self.virtual_sim = None
         self.virtual_bus = None
         self.device_info = ""
+        self.capability = None
+        self.last_diag = None
+        self.capabilityUpdated.emit(None)
         self.connectedChanged.emit(False, "")
         self.statusMessage.emit("已断开设备连接")
 
@@ -290,6 +315,14 @@ class StudioSession(QObject):
                     )
                 except Exception:
                     pass
+                # 若设备支持 WG-CDNP v2，以 ~2 Hz 慢周期同步 32B 硬件诊断快照（DRV8323/ISR耗时/黑匣子）
+                if self.capability is not None and not self._is_polling_paused():
+                    try:
+                        diag = client.query_diag(timeout_s=0.12)
+                        self.last_diag = diag
+                        self.diagUpdated.emit(diag)
+                    except Exception:
+                        pass
 
             sleep_s = self._poll_interval_s - (time.monotonic() - t0)
             if sleep_s > 0.0:

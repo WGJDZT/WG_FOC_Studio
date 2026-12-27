@@ -175,31 +175,45 @@ class RegmapTab(QWidget):
     def read_all_registers(self) -> None:
         if self.session.client is None:
             return
+        from wg_foc_studio.transport import KpcdProtocolError
+
         c = self.session.client
+        read_cnt = 0
         try:
             with self.session.suspend_polling():
                 c.refresh_cur_scale()
                 for r in KPCD_REGISTERS:
-                    self._live_vals[r.name] = c.read_register(r)
+                    try:
+                        self._live_vals[r.name] = c.read_register(r)
+                        read_cnt += 1
+                    except KpcdProtocolError:
+                        continue
             self._rebuild_table()
-            self.session.statusMessage.emit(f"已读取全部 {len(KPCD_REGISTERS)} 个 KPCD 寄存器")
+            self.session.statusMessage.emit(f"已读取 {read_cnt}/{len(KPCD_REGISTERS)} 个 KPCD / WG-CDNP 寄存器")
         except Exception as exc:
             self.session.errorOccurred.emit(f"读取寄存器表失败: {exc}")
 
     def read_defaults_and_diff(self) -> None:
         if self.session.client is None:
             return
+        from wg_foc_studio.transport import KpcdProtocolError
+
         c = self.session.client
         try:
             with self.session.suspend_polling():
                 for r in KPCD_REGISTERS:
-                    self._live_vals[r.name] = c.read_register(r, read_default=False)
-                    self._dft_vals[r.name] = c.read_register(r, read_default=True)
+                    try:
+                        self._live_vals[r.name] = c.read_register(r, read_default=False)
+                        self._dft_vals[r.name] = c.read_register(r, read_default=True)
+                    except KpcdProtocolError:
+                        continue
             self._rebuild_table()
             diff_cnt = sum(
                 1
                 for r in KPCD_REGISTERS
-                if abs(float(self._live_vals[r.name]) - float(self._dft_vals[r.name])) > 1e-6
+                if r.name in self._live_vals
+                and r.name in self._dft_vals
+                and abs(float(self._live_vals[r.name]) - float(self._dft_vals[r.name])) > 1e-6
             )
             self.session.statusMessage.emit(f"出厂默认值 Diff 完成：共 {diff_cnt} 项与出厂配置不同（已琥珀高亮）")
         except Exception as exc:

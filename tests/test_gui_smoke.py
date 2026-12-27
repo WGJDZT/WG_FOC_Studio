@@ -75,7 +75,9 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
             assert win.tabs.currentWidget() is win.tuning_tab
             assert win.tuning_tab.calc_tabs.currentIndex() == 1
 
-        # 5. 调参台：依次测试 3 种编译路径视图 + 极零点 / LQR DARE / ADRC / 陷波 Bode
+        # 5. 调参台：验证自动发现能力、3 种编译路径视图、陷波直写固件与 WG-CDNP 高级补偿下发
+        assert win.session.capability is not None
+        assert win.session.capability.schema_matches
         for p_idx in range(3):
             win.tuning_tab.path_combo.setCurrentIndex(p_idx)
             _pump_events(app, 0.02)
@@ -86,14 +88,22 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
         win.tuning_tab._calc_adrc()
         assert "adrc_b0_ms" in win.tuning_tab.lbl_calc_out.text()
         win.tuning_tab._update_notch_plot()
+        assert win.tuning_tab.write_notch0_to_device()
+        assert win.tuning_tab.write_wg_advanced()
+        assert win.tuning_tab.read_wg_advanced()
 
-        # 6. 六步自校准：一键顺序执行全部六步引导
+        # 6. 六步自校准：一键顺序执行全部六步引导 + 0x12 BLOB 拉取/写回 256 点齿槽表
         win.calib_tab.run_all_steps()
         assert all(b.text() == "已完成" for b in win.calib_tab._step_badges)
+        assert win.calib_tab.pull_anticog_blob()
+        assert win.calib_tab.push_anticog_blob()
 
-        # 7. 寄存器表刷新、出厂默认值 Diff & 搜索过滤
+        # 7. 寄存器表刷新、出厂默认值 Diff & 搜索过滤（含 WG-CDNP 130+ 寄存器）
         win.regmap_tab.read_all_registers()
         win.regmap_tab.read_defaults_and_diff()
+        win.regmap_tab.search_edit.setText("wg_notch")
+        _pump_events(app, 0.03)
+        assert win.regmap_tab.table.rowCount() >= 6
         win.regmap_tab.search_edit.setText("pid")
         _pump_events(app, 0.03)
         assert win.regmap_tab.table.rowCount() > 0
@@ -120,7 +130,7 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
         win.inspector_tab._save_current_macro()
         assert any(macros_dir.glob("*.json"))
 
-        # 11. 模拟注入 DRV8323RS 预驱故障 (bit11) -> 验证 64 帧黑匣子自动捕获 + 点击行青色游标联动
+        # 11. 模拟注入 DRV8323RS 预驱故障 (bit11) -> 验证 64 帧黑匣子自动捕获 + 单总线 0x12 BLOB 拉取 + REARM_BB
         _pump_events(app, 0.25)
         win.dashboard_tab._inject_sim_fault(1 << 11, "DRV8323RS 预驱故障")
         deadline = time.monotonic() + 1.8
@@ -128,6 +138,8 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
             _pump_events(app, 0.04)
         assert win.blackbox_tab.table.rowCount() == 64
         assert win.blackbox_tab.history_count >= 1
+        assert win.blackbox_tab.pull_from_device_blob()
+        assert win.blackbox_tab.rearm_device_blackbox()
         win.blackbox_tab.table.selectRow(10)
         _pump_events(app, 0.02)
         assert win.blackbox_tab._inspect_lines[0].isVisible()
@@ -181,15 +193,19 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
         assert saved_rep is not None and report_file.is_file()
         assert "<svg" in report_file.read_text(encoding="utf-8")
 
-        # 15. 切换至【虚拟 3 轴 RS-485】模式并验证自动发现 3 节点 (0x01/0x02/0x03)、节点快切与昼夜主题切换
+        # 15. 切换至【虚拟 3 轴 RS-485】模式并验证自动发现 3 节点与切轴自动识别控制路径 (0x01/0x02/0x03)
         win._toggle_connect()  # 断开单轴
         win.conn_mode_combo.setCurrentIndex(1)  # 虚拟 3 轴 RS-485
         win._toggle_connect()
         _pump_events(app, 0.15)
         assert len(win._discovered_nodes) == 3
+        assert win.tuning_tab.path_combo.currentData() == "CASCADE_PID"
         win._select_bus_node(0x02)
         assert win.mac_spin.value() == 0x02
         assert "0x02" in win.lbl_conn_badge.text()
+        assert win.tuning_tab.path_combo.currentData() == "HYBRID_LQR"
+        win._select_bus_node(0x03)
+        assert win.tuning_tab.path_combo.currentData() == "ADRC"
         win.toggle_theme()
         _pump_events(app, 0.02)
         win.toggle_theme()

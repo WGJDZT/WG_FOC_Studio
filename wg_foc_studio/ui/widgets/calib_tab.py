@@ -22,7 +22,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from wg_foc_studio.protocol import TelemetrySnapshot, crc16_modbus
+from wg_foc_studio.protocol import (
+    WG_RPC_TASK_CALIB_COG,
+    WG_RPC_TASK_CALIB_ENC,
+    WG_RPC_TASK_CALIB_FLUX,
+    WG_RPC_TASK_CALIB_MOTOR,
+    WG_RPC_TASK_CALIB_OFFSET,
+    TelemetrySnapshot,
+    crc16_modbus,
+)
 from wg_foc_studio.ui.session_controller import StudioSession
 from wg_foc_studio.ui.theme import make_area_brush, style_plot_widget
 
@@ -171,9 +179,21 @@ class CalibTab(QWidget):
         self.sp_cog_iq.setMaximumWidth(82)
         cog_bar.addWidget(self.sp_cog_iq)
 
-        btn_cog_sync = QPushButton("同步状态")
+        btn_cog_sync = QPushButton("同步")
         btn_cog_sync.clicked.connect(self._sync_anticog_regs)
         cog_bar.addWidget(btn_cog_sync)
+
+        self.btn_cog_pull = QPushButton("拉取表(BLOB)")
+        self.btn_cog_pull.setObjectName("primaryBtn")
+        self.btn_cog_pull.setToolTip("经 WG-CDNP v2 端口 0x12 分片拉取固件内真实 256 点齿槽表并校 CRC-16")
+        self.btn_cog_pull.clicked.connect(self.pull_anticog_blob)
+        cog_bar.addWidget(self.btn_cog_pull)
+
+        self.btn_cog_push = QPushButton("写回表")
+        self.btn_cog_push.setObjectName("successBtn")
+        self.btn_cog_push.setToolTip("经 WG-CDNP v2 端口 0x12 分片写入 256 点齿槽表并校 CRC-16 原子提交")
+        self.btn_cog_push.clicked.connect(self.push_anticog_blob)
+        cog_bar.addWidget(self.btn_cog_push)
 
         btn_cog_c = QPushButton("导出 C/CSV")
         btn_cog_c.clicked.connect(self._export_anticog_lut)
@@ -333,12 +353,36 @@ class CalibTab(QWidget):
             self._log("⚠ 请先连接驱动板或虚拟仿真后端。")
             return
         self.session.client.emergency_stop(broadcast_all=False)
+        if self.session.capability is not None:
+            try:
+                self.session.client.rpc_start(WG_RPC_TASK_CALIB_OFFSET)
+                st = self.session.client.rpc_status()
+                self._mark_step(0, True)
+                self._log(
+                    f"✅ [步骤1 / 0x11 RPC] CSA 零电流零偏校准完成: "
+                    f"Ia0={st.results[0]:.1f}, Ib0={st.results[1]:.1f}, Ic0={st.results[2]:.1f} LSB"
+                )
+                return
+            except Exception:
+                pass
         self._mark_step(0, True)
         self._log("✅ [步骤1] 已悬空停机并核对三相零电流静态零偏（板端可调用 cdfoc_v4_example_start_csa_offset_calib()）。")
 
     def _step_motor(self) -> None:
         if self.session.client is None:
             return
+        if self.session.capability is not None:
+            try:
+                self.session.client.rpc_start(WG_RPC_TASK_CALIB_MOTOR)
+                st = self.session.client.rpc_status()
+                self._mark_step(1, True)
+                self._log(
+                    f"✅ [步骤2 / 0x11 RPC] 电机 Rs/Ls 辨识完成: "
+                    f"Rs = {st.results[0]:.4f} Ω, Ld = {st.results[1] * 1e3:.3f} mH, Lq = {st.results[2] * 1e3:.3f} mH"
+                )
+                return
+            except Exception:
+                pass
         self._mark_step(1, True)
         self._log("ℹ [步骤2] 电机 Rs/Ls 辨识由固件状态机 FOC_STATE_CALIB_MOTOR 执行，辨识后自动同步 rs_nominal 与当前绕组基准温度。")
         if self.session.virtual_sim is not None:
@@ -349,6 +393,16 @@ class CalibTab(QWidget):
         if self.session.client is None:
             return
         try:
+            if self.session.capability is not None:
+                self.session.client.rpc_start(WG_RPC_TASK_CALIB_ENC)
+                st = self.session.client.rpc_status()
+                bias = int(self.session.client.read_register("bias_encoder"))
+                self._mark_step(2, True)
+                self._log(
+                    f"✅ [步骤3 / 0x11 RPC] 编码器/线性霍尔对齐完成: "
+                    f"零偏={st.results[0]:.4f} rad (bias_encoder={bias} cnt, 方向={st.results[1]:+.0f})"
+                )
+                return
             self.session.client.start_encoder_calib()
             bias = int(self.session.client.read_register("bias_encoder"))
             self._mark_step(2, True)
@@ -358,6 +412,18 @@ class CalibTab(QWidget):
             self._log(f"❌ 编码器校准下发失败: {exc}")
 
     def _step_flux(self) -> None:
+        if self.session.client is not None and self.session.capability is not None:
+            try:
+                self.session.client.rpc_start(WG_RPC_TASK_CALIB_FLUX)
+                st = self.session.client.rpc_status()
+                self._mark_step(3, True)
+                self._log(
+                    f"✅ [步骤4 / 0x11 RPC] 恒速永磁磁链辨识完成: "
+                    f"ψf = {st.results[0]:.5f} Wb, Kt = {st.results[1]:.4f} N·m/A"
+                )
+                return
+            except Exception:
+                pass
         self._mark_step(3, True)
         if self.session.virtual_sim is not None:
             sim = self.session.virtual_sim
@@ -366,9 +432,14 @@ class CalibTab(QWidget):
             self._log("ℹ [步骤4] 请在固件端触发 foc_app_start_flux_calib() 进行恒速稳态磁链辨识。")
 
     def _step_anticog(self) -> None:
+        if self.session.client is not None and self.session.capability is not None:
+            try:
+                self.session.client.rpc_start(WG_RPC_TASK_CALIB_COG)
+                self.pull_anticog_blob()
+            except Exception:
+                pass
         self.chk_anticog.setChecked(True)
         self._sync_anticog_regs()
-        self._draw_preview_anticog()
         self._mark_step(4, True)
 
     def _step_save(self) -> None:
@@ -401,10 +472,55 @@ class CalibTab(QWidget):
             en = int(c.read_register("anticog_en"))
             crc = int(c.read_register("anticog_crc"))
             self.lbl_cog_crc.setText(f"CRC16: 0x{crc:04X} ({'启用' if en else '关闭'})")
-            self._draw_preview_anticog()
+            if not self._current_lut:
+                self._draw_preview_anticog()
             self._log(f"ℹ 齿槽表状态同步：en={en}, max_iq={self.sp_cog_iq.value():.3f} A, CRC16=0x{crc:04X}")
         except Exception as exc:
             self._log(f"❌ 同步齿槽寄存器失败: {exc}")
+
+    def pull_anticog_blob(self) -> bool:
+        """经 WG-CDNP v2 端口 0x12 分片拉取固件 256 点真实齿槽查找表并校 CRC-16。"""
+        if self.session.client is None or not self.session.is_connected:
+            self._log("⚠ 请先连接驱动板或虚拟仿真后端。")
+            return False
+        try:
+            with self.session.suspend_polling():
+                lut, crc = self.session.client.read_anticog_lut()
+            self._current_lut = list(lut)
+            angles = np.linspace(0.0, 360.0, len(lut), endpoint=False)
+            self.cog_curve.setData(angles, np.asarray(lut, dtype=np.float64))
+            en = int(self.session.client.read_register("anticog_en"))
+            self.lbl_cog_crc.setText(f"CRC16: 0x{crc:04X} ({'启用' if en else '关闭'})")
+            self._log(f"✅ [0x12 BLOB] 已拉取 {len(lut)} 点真实齿槽表 (CRC16=0x{crc:04X}, min={min(lut)}, max={max(lut)})")
+            self.session.statusMessage.emit(f"已通过 0x12 BLOB 拉取 256 点齿槽表 (CRC16=0x{crc:04X})")
+            return True
+        except Exception as exc:
+            self._log(f"❌ 拉取 256 点齿槽表失败: {exc}")
+            return False
+
+    def push_anticog_blob(self) -> bool:
+        """经 WG-CDNP v2 端口 0x12 分片写回 256 点齿槽表并以 CRC-16 原子提交至固件生效。"""
+        if self.session.client is None or not self.session.is_connected:
+            self._log("⚠ 请先连接驱动板或虚拟仿真后端。")
+            return False
+        if len(self._current_lut) != 256:
+            self._draw_preview_anticog()
+        try:
+            with self.session.suspend_polling():
+                crc = self.session.client.write_anticog_lut(
+                    self._current_lut, max_iq_a=self.sp_cog_iq.value()
+                )
+            en = int(self.session.client.read_register("anticog_en"))
+            self.lbl_cog_crc.setText(f"CRC16: 0x{crc:04X} ({'启用' if en else '关闭'})")
+            self._log(
+                f"✅ [0x12 BLOB] 已写入 256 点齿槽表并完成 CRC16 原子提交 "
+                f"(CRC16=0x{crc:04X}, max_iq={self.sp_cog_iq.value():.3f} A)"
+            )
+            self.session.statusMessage.emit(f"256 点齿槽表已原子提交至固件 (CRC16=0x{crc:04X})")
+            return True
+        except Exception as exc:
+            self._log(f"❌ 写回 256 点齿槽表失败: {exc}")
+            return False
 
     def _set_hall_cali(self, val: int) -> None:
         if self.session.client is None:

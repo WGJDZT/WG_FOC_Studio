@@ -62,16 +62,28 @@ class BlackboxTab(QWidget):
         self.history_combo.currentIndexChanged.connect(self._on_history_selected)
         bar.addWidget(self.history_combo)
 
-        self.lbl_summary = QLabel("等待 PB10 DBG_TX / KPCD 端口 0x09 自动捕获故障黑匣子，或手动导入 CSV...")
+        self.lbl_summary = QLabel("支持 PB10 自动捕获或通过单根 RS-485 总线 (0x12 BLOB) 随时拉取 64 帧黑匣子...")
         self.lbl_summary.setStyleSheet("color: #FDE68A; font-weight: 700;")
         bar.addWidget(self.lbl_summary, 1)
 
-        btn_load = QPushButton("导入 CSV / 日志")
+        self.btn_pull_blob = QPushButton("单总线拉取 (0x12 BLOB)")
+        self.btn_pull_blob.setObjectName("successBtn")
+        self.btn_pull_blob.setToolTip("无需连接 PB10 串口，直接经主 RS-485/CDBUS 端口 0x12 分片拉取 64 帧二进制黑匣子")
+        self.btn_pull_blob.clicked.connect(self.pull_from_device_blob)
+        bar.addWidget(self.btn_pull_blob)
+
+        self.btn_rearm_bb = QPushButton("重装待命")
+        self.btn_rearm_bb.setObjectName("warnBtn")
+        self.btn_rearm_bb.setToolTip("发送 WG-CDNP 0x11 RPC (REARM_BB) 解除冻结并恢复循环录波")
+        self.btn_rearm_bb.clicked.connect(self.rearm_device_blackbox)
+        bar.addWidget(self.btn_rearm_bb)
+
+        btn_load = QPushButton("导入 CSV")
         btn_load.setObjectName("primaryBtn")
         btn_load.clicked.connect(self._on_import)
         bar.addWidget(btn_load)
 
-        btn_save = QPushButton("导出 CSV 报告")
+        btn_save = QPushButton("导出 CSV")
         btn_save.clicked.connect(self._on_export)
         bar.addWidget(btn_save)
         root.addWidget(bar_card)
@@ -301,3 +313,37 @@ class BlackboxTab(QWidget):
             return
         self._capture.save_csv(path)
         self.session.statusMessage.emit(f"黑匣子报告已保存至 {path}")
+
+    def pull_from_device_blob(self) -> bool:
+        """经 WG-CDNP v2 端口 0x12 BLOB 单根 RS-485/CDBUS 总线拉取 64 帧二进制黑匣子（免 PB10 串口）。"""
+        if self.session.client is None or not self.session.is_connected:
+            self.session.errorOccurred.emit("请先连接驱动板或虚拟仿真后端再拉取黑匣子。")
+            return False
+        try:
+            with self.session.suspend_polling():
+                cap, info = self.session.client.read_blackbox_blob()
+            if not cap.frames:
+                self.session.statusMessage.emit("当前设备黑匣子缓冲为空（0 帧）。")
+                return False
+            self.load_capture(cap, record_history=True)
+            self.session.statusMessage.emit(
+                f"✅ 已通过单总线 0x12 BLOB 拉取 {len(cap.frames)} 帧黑匣子（CRC16=0x{info.crc16:04X}）"
+            )
+            return True
+        except Exception as exc:
+            self.session.errorOccurred.emit(f"单总线拉取黑匣子失败（设备可能未开启 WG-CDNP v2）: {exc}")
+            return False
+
+    def rearm_device_blackbox(self) -> bool:
+        """经 WG-CDNP v2 端口 0x11 RPC (REARM_BB) 解除黑匣子冻结并恢复循环录波待命。"""
+        if self.session.client is None or not self.session.is_connected:
+            self.session.errorOccurred.emit("请先连接驱动板再执行重装待命。")
+            return False
+        try:
+            with self.session.suspend_polling():
+                self.session.client.rearm_blackbox()
+            self.session.statusMessage.emit("✅ 已发送 0x11 RPC (REARM_BB)，设备故障黑匣子已解除冻结重装待命")
+            return True
+        except Exception as exc:
+            self.session.errorOccurred.emit(f"黑匣子重装待命失败: {exc}")
+            return False

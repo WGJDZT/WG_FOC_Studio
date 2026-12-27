@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from .crc16 import crc16_modbus
 from .kpcd_regmap import REG_BY_OFFSET
+from .wg_cdnp_defs import WG_CDNP_PORT_NAMES
 
 KPCD_MAC_HOST_DEFAULT = 0x00
 KPCD_MAC_SLAVE_DEFAULT = 0xFE
@@ -40,6 +41,7 @@ PORT_NAMES: dict[int, str] = {
     KPCD_PORT_IAP: "IAP(0x08)",
     KPCD_PORT_DBG_PRINT: "DBG_PRINT(0x09)",
     KPCD_PORT_DBG_WAVE: "DBG_WAVE(0x0A)",
+    **WG_CDNP_PORT_NAMES,
 }
 
 
@@ -332,4 +334,10 @@ def describe_kpcd_frame(frame: KpcdFrame) -> str:
             return f"{pname} {cmd_map.get(p[0], hex(p[0]))} @{addr:#010x} ({len(p) - 5}B)"
     elif sport == KPCD_PORT_DBG_PRINT:
         return f"{pname} {p.decode('utf-8', errors='replace').strip()}"
+    elif sport in WG_CDNP_PORT_NAMES:
+        from .wg_cdnp import describe_wg_cdnp_frame
+
+        desc = describe_wg_cdnp_frame(frame)
+        if desc is not None:
+            return desc
     return f"{pname} payload={len(p)}B"

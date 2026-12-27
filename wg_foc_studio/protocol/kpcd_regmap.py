@@ -7,6 +7,10 @@ import struct
 from dataclasses import dataclass
 from typing import Any
 
+from .wg_cdnp_defs import WG_CDNP_EXT_REG_SPECS, WG_SCOPE_SIGNALS
+
+_SCOPE_SIG_NAMES: dict[int, str] = {sid: name for sid, name, _ in WG_SCOPE_SIGNALS}
+
 COUNTS_PER_REV: float = 65536.0
 TWO_PI: float = 2.0 * math.pi
 RAD_TO_COUNTS: float = COUNTS_PER_REV / TWO_PI
@@ -78,7 +82,7 @@ class RegisterDef:
 
 
 # 全量 KPCD Rev4.4 寄存器目录（按功能域分组，地址与 WG_FOC/comm/kpcd_regmap.h 逐一对应）
-KPCD_REGISTERS: tuple[RegisterDef, ...] = (
+KPCD_LEGACY_REGISTERS: tuple[RegisterDef, ...] = (
     # ---- 系统与总线 ----
     RegisterDef("magic_code", 0x0000, "u16", "系统与总线", True, "hex", "固定魔数 0x4B50", 0x4B50),
     RegisterDef("conf_ver", 0x0002, "u16", "系统与总线", True, "hex", "寄存器表版本号", 0x0100),
@@ -178,6 +182,23 @@ KPCD_REGISTERS: tuple[RegisterDef, ...] = (
     RegisterDef("meas_pos2", 0x04B0, "i32", "实时遥测", True, "cnt", "二号编码器多圈位置", 0),
 )
 
+# WG-CDNP v2 扩展 SI 稀疏寄存器目录 (0x0500..0x073F，由单一 Schema 自动同步)
+WG_EXT_REGISTERS: tuple[RegisterDef, ...] = tuple(
+    RegisterDef(
+        name=name,
+        offset=offset,
+        dtype=dtype,
+        group=group,
+        readonly=readonly,
+        unit=unit,
+        desc=desc,
+        default=default,
+    )
+    for offset, name, dtype, group, default, readonly, unit, desc in WG_CDNP_EXT_REG_SPECS
+)
+
+KPCD_REGISTERS: tuple[RegisterDef, ...] = KPCD_LEGACY_REGISTERS + WG_EXT_REGISTERS
+
 REG_BY_NAME: dict[str, RegisterDef] = {r.name: r for r in KPCD_REGISTERS}
 REG_BY_OFFSET: dict[int, RegisterDef] = {r.offset: r for r in KPCD_REGISTERS}
 REG_GROUPS: tuple[str, ...] = tuple(dict.fromkeys(r.group for r in KPCD_REGISTERS))
@@ -262,13 +283,31 @@ def format_reg_physical(reg: RegisterDef, raw_val: int | float, cur_scale: float
         st = int(raw_val)
         label = KPCD_STATE_LABELS.get(st, "未知模式")
         return f"{st} ({label})"
-    if reg.unit == "hex":
+    if reg.name == "wg_elec_sensor_type":
+        return "0 (磁编码器)" if int(raw_val) == 0 else "1 (线性霍尔)"
+    if reg.name == "wg_svpwm_mode":
+        return "0 (7段式)" if int(raw_val) == 0 else "1 (5段式)"
+    if reg.unit == "bool":
+        return "开启 (1)" if int(raw_val) else "关闭 (0)"
+    if reg.unit in ("hex", "mask"):
         width = reg.size * 2
         return f"0x{int(raw_val):0{width}X}"
+    if reg.unit == "sig_id[4]":
+        v = int(raw_val) & 0xFFFFFFFF
+        chs = [_SCOPE_SIG_NAMES.get((v >> (8 * i)) & 0xFF, f"SIG{(v >> (8 * i)) & 0xFF}") for i in range(4)]
+        return f"[{' | '.join(chs)}]"
     if reg.unit == "0.1V":
         return f"{raw_val * 0.1:.1f} V"
     if reg.unit == "0.1°C":
         return f"{raw_val * 0.1:.1f} °C"
+    if reg.unit == "C":
+        return f"{float(raw_val):.1f} °C"
+    if reg.unit == "Ohm":
+        return f"{float(raw_val):.4f} Ω"
+    if reg.unit == "H":
+        return f"{float(raw_val) * 1e3:.3f} mH"
+    if reg.unit == "us":
+        return f"{int(raw_val)} μs"
     if reg.name in ("meas_iq", "meas_id", "bus_current", "tgt_iq", "tgt_iq_ff", "cur_limit_min", "cur_limit_max", "ocp_fast", "ocp_slow", "anticog_max_iq"):
         return f"{raw_val * cur_scale:.3f} A ({int(raw_val)} cnt)"
     if reg.name in ("meas_pos", "tgt_pos", "tp_pos", "bias_pos", "pos_in_min", "pos_in_max", "meas_pos2"):
