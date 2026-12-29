@@ -206,6 +206,33 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
         assert win.tuning_tab.path_combo.currentData() == "HYBRID_LQR"
         win._select_bus_node(0x03)
         assert win.tuning_tab.path_combo.currentData() == "ADRC"
+
+        # 16. 切换至【虚拟 WG Dual R5 双轴】模式：验证双轴扫描、R5 联锁诊断无 DRV8323 误报、一键参数辨识与切轴传感器识别
+        win._toggle_connect()  # 断开 3 轴总线
+        r5_idx = win.conn_mode_combo.findData("sim_r5")
+        assert r5_idx >= 0
+        win.conn_mode_combo.setCurrentIndex(r5_idx)
+        win._toggle_connect()
+        win.tabs.setCurrentWidget(win.dashboard_tab)
+        _pump_events(app, 0.25)
+        assert len(win._discovered_nodes) == 2
+        assert win.session.capability is not None and win.session.capability.is_wg_dual_r5
+        assert win.session.capability.elec_sensor_type == 0  # Axis A: SPI Encoder
+        assert win.dashboard_tab.lbl_r5_interlock.isVisible()
+        assert not win.dashboard_tab.drv_bit_matrix.isVisible()
+        # 触发一次 R5 状态字解码，确认健康态 (0x0000, 0x000D) 显示 R5 联锁正常且无 DRV8323 误报
+        win.dashboard_tab.decode_drv8323_inputs()
+        assert "WG Dual FOC R5" in win.dashboard_tab.fault_detail.toPlainText()
+        assert "DRV8323RS" not in win.dashboard_tab.fault_detail.toPlainText()
+        # 一键有感全套参数辨识 (0x11 FULL_MOTOR_ID=9) + 电机铭牌回读
+        assert win.calib_tab.run_full_motor_id()
+        assert win.calib_tab.r5_id_progress.value() == 100
+        assert "0.5000 Ω" in win.calib_tab.lbl_motor_datasheet.text()
+        # 切换至轴 B (MAC 0x02) 验证自动刷新为 ABZ 正交编码器 (sensor_type=2)
+        win._select_bus_node(0x02)
+        _pump_events(app, 0.08)
+        assert win.session.capability is not None and win.session.capability.elec_sensor_type == 2
+
         win.toggle_theme()
         _pump_events(app, 0.02)
         win.toggle_theme()

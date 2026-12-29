@@ -104,3 +104,113 @@ def decode_drv8323_status(reg0_val: int, reg1_val: int = 0) -> Drv8323Diagnosis:
         active_bits=tuple(hits),
         affected_legs=tuple(legs),
     )
+
+
+# ==================== WG Dual FOC R5 (hw_rev=0x0500) 板级安全联锁诊断解码 ====================
+
+WG_R5_ERR_DEFS: dict[int, tuple[str, str, str]] = {
+    0: ("OK", "整板联锁正常", "无板级故障。"),
+    1: ("BAD_BIND", "硬件端口/配置绑定非法", "检查 PWM ARR、载波频率与 ADC Vref 参数合法性。"),
+    2: ("BAD_ADC", "ADC123 同步采样帧越界或标志无效", "检查三相抢占同步触发与 ADC 采样窗口。"),
+    3: ("LOST_SAMPLE", "20 kHz 快环遗漏消费三相电流帧", "排查快环 ISR 超时阻塞或中断优先级抢占。"),
+    4: ("BAD_BUS", "母线电压超出 R5 窗口 (10.5~25.5 V)", "检查直流电源供电电压与 PC2(VDC) 分压回路。"),
+    5: ("BAD_NTC", "板载功率 NTC 或电机绕组 NTC 异常/过温", "检查功率管温升 (>75°C) 或裸电机 require_motor_ntc 配置。"),
+    6: ("BAD_OFFSET", "1024 帧零偏均值/噪声超出筛查阈值", "确保停机悬空无相电流，检查 CSA 供电与接地噪声。"),
+    7: ("NOT_READY", "未完成 1024 帧零偏/单次 PC9 ARM 授权或监视超时", "先执行静态零偏校准并保持 1 kHz housekeeping 刷新。"),
+    8: ("BAD_PWM", "PWM 占空比越界 [0.10..0.90] 或写入拒绝", "检查 SVPWM 硬限幅配置。"),
+    9: ("OVERCURRENT", "三相峰值电流触及板级软守护", "检查 peak_guard_a 档位、相间短路或电流环整定。"),
+    10: ("TRIPPED", "硬件 nFAULT / 跨轴联动安全急停跳闸", "排查 PC14(A_FLT)/PC7(B_FLT) 栅驱故障并导出 64 帧黑匣子。"),
+    11: ("BRAKE_UNSUPPORTED", "R5 硬件不支持主动短路制动", "请保持标准高阻态安全停机 (IDLE)。"),
+    12: ("CAN_LOCKED", "CAN2 错误触发 ES0003 永久急停锁死", "排查 CAN2 总线断线/短路后重启控制器复位。"),
+}
+
+WG_R5_STATUS_BITS: tuple[tuple[int, str, str], ...] = (
+    (0, "CALIBRATED", "1024 帧静态零偏已就绪"),
+    (1, "RUNNING", "功率级武装运行中"),
+    (2, "NTC_OK", "温度监视正常"),
+    (3, "BUS_OK", "母线电压在安全窗内"),
+    (4, "CAN_LOCKED", "CAN2 已触发 ES0003 锁死"),
+)
+
+
+@dataclass(frozen=True)
+class WgR5BoardDiagnosis:
+    """WG Dual FOC R5 (hw_rev=0x0500) 端口 0x13 板级错误码与联锁位图解码结果。"""
+
+    err_code: int
+    status_mask: int
+    err_symbol: str
+    err_zh: str
+    suggestion: str
+    calibrated: bool
+    running: bool
+    ntc_ok: bool
+    bus_ok: bool
+    can_locked: bool
+
+    @property
+    def has_fault(self) -> bool:
+        return self.err_code != 0 or self.can_locked
+
+    @property
+    def is_ready_to_arm(self) -> bool:
+        return (not self.has_fault) and self.calibrated and self.ntc_ok and self.bus_ok
+
+    def format_report_zh(self) -> str:
+        """生成面向 R5 硬件调试的中文板级安全联锁诊断报告。"""
+        flags = [
+            f"零偏={'已就绪' if self.calibrated else '未校准'}",
+            f"功率级={'运行中' if self.running else '安全关断'}",
+            f"NTC={'正常' if self.ntc_ok else '异常'}",
+            f"母线={'正常' if self.bus_ok else '异常'}",
+        ]
+        if self.can_locked:
+            flags.append("CAN2=ES0003锁死")
+        flag_line = " | ".join(flags)
+        if not self.has_fault:
+            ready_txt = "可安全执行 PC9 ARM 武装" if self.is_ready_to_arm else "待完成 1024 帧零偏或监视就绪"
+            return (
+                f"✅ WG Dual FOC R5 板级联锁正常 (err={self.err_code} [{self.err_symbol}], "
+                f"status=0x{self.status_mask:04X}) | {ready_txt}\n"
+                f"  • 轴状态：{flag_line}"
+            )
+        return (
+            f"🔥 WG Dual FOC R5 板级保护触发 (err={self.err_code} [{self.err_symbol}], "
+            f"status=0x{self.status_mask:04X})\n"
+            f"  • 故障原因：{self.err_zh}\n"
+            f"  • 排障建议：{self.suggestion}\n"
+            f"  • 轴状态：{flag_line}"
+        )
+
+
+def decode_wg_r5_board_status(reg0_err: int, reg1_status: int = 0) -> WgR5BoardDiagnosis:
+    """解码 WG Dual FOC R5 在 WG-CDNP 端口 0x13 回传的板级错误码与联锁状态位图。"""
+    err = int(reg0_err) & 0xFFFF
+    st = int(reg1_status) & 0xFFFF
+    sym, zh, tip = WG_R5_ERR_DEFS.get(
+        err, (f"ERR_{err}", f"未知板级错误码 ({err})", "请核对 bsp_wg_r5_err_t 定义并导出黑匣子日志。")
+    )
+    return WgR5BoardDiagnosis(
+        err_code=err,
+        status_mask=st,
+        err_symbol=sym,
+        err_zh=zh,
+        suggestion=tip,
+        calibrated=bool(st & (1 << 0)),
+        running=bool(st & (1 << 1)),
+        ntc_ok=bool(st & (1 << 2)),
+        bus_ok=bool(st & (1 << 3)),
+        can_locked=bool(st & (1 << 4)),
+    )
+
+
+def decode_hw_driver_status(
+    hw_rev: int | None, reg0_val: int, reg1_val: int = 0
+) -> Drv8323Diagnosis | WgR5BoardDiagnosis:
+    """按硬件板型版本号自动分发解码：R5 (0x0500) 走板级联锁解码，其余走 DRV8323RS SPI 解码。"""
+    from .wg_cdnp_defs import WG_HW_REV_WG_DUAL_R5
+
+    if hw_rev == WG_HW_REV_WG_DUAL_R5:
+        return decode_wg_r5_board_status(reg0_val, reg1_val)
+    return decode_drv8323_status(reg0_val, reg1_val)
+

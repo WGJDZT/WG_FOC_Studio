@@ -35,11 +35,17 @@ from .wg_cdnp_defs import (
     WG_CDNP_PORT_RPC,
     WG_CDNP_PORT_SYNC,
     WG_CDNP_SCHEMA_HASH,
+    WG_HW_REV_NAMES,
+    WG_HW_REV_WG_DUAL_R5,
     WG_RPC_CMD_ABORT,
     WG_RPC_CMD_START,
     WG_RPC_CMD_STATUS,
     WG_RPC_TASK_NAMES,
     WG_SCOPE_SIGNALS,
+    WG_SENSOR_TYPE_ABZ_ENCODER,
+    WG_SENSOR_TYPE_DIGITAL_HALL,
+    WG_SENSOR_TYPE_LINEAR_HALL,
+    WG_SENSOR_TYPE_SPI_ENCODER,
     WG_SYNC_CMD_ARM_TARGET,
     WG_SYNC_CMD_DISARM,
     WG_SYNC_CMD_EXEC_SYNC,
@@ -60,8 +66,10 @@ WG_CTRL_PATH_NAMES: dict[int, str] = {
 WG_CTRL_PATH_IDS: dict[str, int] = {v: k for k, v in WG_CTRL_PATH_NAMES.items()}
 
 WG_SENSOR_TYPE_NAMES: dict[int, str] = {
-    0: "磁编码器 (Encoder)",
-    1: "线性霍尔 (Linear Hall)",
+    WG_SENSOR_TYPE_SPI_ENCODER: "SPI 磁编码器 (SPI Encoder)",
+    WG_SENSOR_TYPE_LINEAR_HALL: "线性霍尔 (Linear Hall)",
+    WG_SENSOR_TYPE_ABZ_ENCODER: "ABZ 正交编码器",
+    WG_SENSOR_TYPE_DIGITAL_HALL: "120° 开关霍尔 (Hall120)",
 }
 
 WG_RPC_STATE_IDLE = 0
@@ -126,6 +134,14 @@ class DeviceCapability:
         return bool(self.feature_bits & WG_CAP_FLOAT)
 
     @property
+    def is_wg_dual_r5(self) -> bool:
+        return self.hw_rev == WG_HW_REV_WG_DUAL_R5
+
+    @property
+    def board_name(self) -> str:
+        return WG_HW_REV_NAMES.get(self.hw_rev, f"HW {self.hw_rev_str}")
+
+    @property
     def precision_label(self) -> str:
         return "FLOAT" if self.is_float else "IQ20"
 
@@ -155,12 +171,13 @@ class DeviceCapability:
     def summary_badges(self) -> list[str]:
         """生成紧凑能力徽章列表（供侧边栏/状态栏展示）。"""
         khz = f"{self.fast_loop_hz / 1000.0:.0f}kHz" if self.fast_loop_hz >= 1000 else f"{self.fast_loop_hz}Hz"
+        hw_badge = f"WG Dual R5 · {self.axis_count}轴" if self.is_wg_dual_r5 else self.hw_rev_str
         return [
             f"WG-CDNP {self.proto_ver_str}",
             self.ctrl_path_name,
             self.precision_label,
             khz,
-            self.hw_rev_str,
+            hw_badge,
         ]
 
 

@@ -7,7 +7,7 @@
 
 面向 **[WG_FOC](https://github.com/WGJDZT/WG_FOC)** 永磁同步电机（PMSM / BLDC）固件框架的高效率桌面调试上位机与无界面自动化测试 SDK。
 
-全面支持 **KPCD Rev4.4 向下兼容层** 与全新设计的 **WG-CDNP v2 协议扩展层**（单一 JSON Schema 驱动双端零漂移同步，SHA-256 哈希 `0x893C6FFD`）：连接/切轴自动发现固件控制路径与编译特性、单根 RS-485 线直拉 64 帧二进制黑匣子、分片读写并校 CRC-16 原子提交 256 点齿槽表与 64 点 INL 表、实时回传 DRV8323RS SPI 故障字与快环 ISR 耗时、以及多轴预装 + `0xFF` 广播同步齐发。内置 **单轴与 3 轴共享虚拟 RS-485 200 Hz PMSM 仿真后端**——无需上电接板，即可零风险体验全部 9 大模块。
+全面支持 **KPCD Rev4.4 向下兼容层** 与全新设计的 **WG-CDNP v2 协议扩展层**（单一 JSON Schema 驱动双端零漂移同步，SHA-256 哈希 `0xB63FCCFD`）：原生兼容 **CDFOC v4.3.1 (STM32G431 单轴)** 与 **WG Dual FOC R5 (AT32F435RGT7 双轴隔离板，单物理口双 MAC `0x01`/`0x02`)**，连接/切轴自动发现硬件板型、有感传感器（SPI 磁编 / 线性霍尔 / ABZ / 120° 开关霍尔）、控制路径与编译特性；支持 `0x11 FULL_MOTOR_ID` 一键有感全套参数辨识与电机铭牌回读、单总线直拉 64 帧二进制黑匣子、分片读写并校 CRC-16 原子提交 256 点齿槽表与 64 点 INL 表、按板型自适应解码 DRV8323RS SPI 故障字或 R5 板级安全联锁状态，以及多轴预装 + `0xFF` 广播同步齐发。内置 **单轴 CDFOC、WG Dual R5 双轴与 3 轴共享虚拟 RS-485 200 Hz PMSM 仿真后端**——无需上电接板，即可零风险体验全部 9 大模块。
 
 ---
 
@@ -92,9 +92,9 @@ flowchart LR
 
 ### 工程级可靠性细节
 
-- **单一 Schema 零漂移约束**：[`WG_FOC/comm/wg_cdnp_schema.json`](https://github.com/WGJDZT/WG_FOC/blob/main/comm/wg_cdnp_schema.json) 由代码生成器同步产出固件 [`wg_cdnp_defs.h`](https://github.com/WGJDZT/WG_FOC/blob/main/comm/wg_cdnp_defs.h) 与上位机 [`wg_cdnp_defs.py`](wg_foc_studio/protocol/wg_cdnp_defs.py)，并嵌入 32 位 SHA-256 哈希 `0x893C6FFD` 在握手时实时校验。
+- **单一 Schema 零漂移约束**：[`WG_FOC/comm/wg_cdnp_schema.json`](https://github.com/WGJDZT/WG_FOC/blob/main/comm/wg_cdnp_schema.json) 由代码生成器同步产出固件 [`wg_cdnp_defs.h`](https://github.com/WGJDZT/WG_FOC/blob/main/comm/wg_cdnp_defs.h) 与上位机 [`wg_cdnp_defs.py`](wg_foc_studio/protocol/wg_cdnp_defs.py)，并嵌入 32 位 SHA-256 哈希 `0xB63FCCFD` 在握手时实时校验。
 - **全链路非阻塞双线程**：主口 KPCD/WG-CDNP 遥测与 2 Hz 硬件诊断轮询、副口 `DBG_TX` 解复用均在后台独立线程运行，实机 RS-485 拔线永不卡死界面；状态栏实时显示 **`RTT (ms) · 轮询 Hz · VOFA+ Hz · 误码计数`**。
-- **多轴总线管理、3 轴同步齐发与联合急停**：内置 **虚拟单轴 CDFOC** 与 **虚拟 3 轴 RS-485 总线（`0x01 CASCADE_PID` / `0x02 HYBRID_LQR` / `0x03 ADRC`）**；支持端口 `0x14 SYNC` 多轴目标预装 + `0xFF` 广播微秒级静默齐发；全局 `Esc` 急停同步发送单播 + 广播 `0xFF` 联合封波。
+- **多板型自适应与多轴同步齐发**：内置 **虚拟单轴 CDFOC**、**虚拟 WG Dual R5 双轴板（`0x01 SPI 磁编` / `0x02 ABZ 正交`，`hw_rev=0x0500`）** 与 **虚拟 3 轴 RS-485 总线（`0x01 CASCADE_PID` / `0x02 HYBRID_LQR` / `0x03 ADRC`）**；支持端口 `0x14 SYNC` 多轴目标预装 + `0xFF` 广播微秒级静默齐发（R5 板端自动汇聚至唯一一次 `PC9 ARM` 上升沿）；全局 `Esc` 急停同步发送单播 + 广播 `0xFF` 联合封波。
 
 ---
 
@@ -102,10 +102,11 @@ flowchart LR
 
 | 通道 / 协议 | 对应固件源码 | 上位机实现与验证 |
 | :--- | :--- | :--- |
-| **WG-CDNP v2 协议扩展层**<br/>(端口 `0x10..0x14` + `0x0500..0x073F` 零 RAM SI 寄存器) | `WG_FOC/comm/wg_cdnp_schema.json`<br/>`WG_FOC/comm/wg_cdnp.h` / `wg_cdnp.c`<br/>`WG_FOC/scripts/gen_wg_cdnp.py` | [`wg_cdnp_defs.py`](wg_foc_studio/protocol/wg_cdnp_defs.py) / [`wg_cdnp.py`](wg_foc_studio/protocol/wg_cdnp.py)<br/>Schema 哈希 `0x893C6FFD` 双端强一致校验，覆盖能力发现、RPC、分片 BLOB+CRC16、32B 诊断与多轴广播 SYNC |
+| **WG-CDNP v2 协议扩展层**<br/>(端口 `0x10..0x14` + `0x0500..0x073F` 零 RAM SI 寄存器) | `WG_FOC/comm/wg_cdnp_schema.json`<br/>`WG_FOC/comm/wg_cdnp.h` / `wg_cdnp.c`<br/>`WG_FOC/scripts/gen_wg_cdnp.py` | [`wg_cdnp_defs.py`](wg_foc_studio/protocol/wg_cdnp_defs.py) / [`wg_cdnp.py`](wg_foc_studio/protocol/wg_cdnp.py)<br/>Schema 哈希 `0xB63FCCFD` 双端强一致校验，统一 4 类有感传感器枚举（SPI/线性霍尔/ABZ/开关霍尔）、`FULL_MOTOR_ID(9)` RPC、分片 BLOB+CRC16、32B 诊断与多轴广播 SYNC |
+| **WG Dual FOC R5 双轴板级适配**<br/>(`hw_rev=0x0500`, 双 MAC `0x01`/`0x02`, `PC9 ARM`) | `WG_FOC/bsp/wg_dual_r5/wg_dual_r5_app.c`<br/>`WG_FOC/bsp/wg_dual_r5/bsp_wg_dual_r5_comm.c`<br/>`WG_FOC/bsp/wg_dual_r5/bsp_wg_dual_r5_foc.c` | [`drv8323.py`](wg_foc_studio/protocol/drv8323.py) (`decode_wg_r5_board_status`) / [`virtual_bus.py`](wg_foc_studio/transport/virtual_bus.py) (`VirtualWgDualR5Transport`) / [`calib_tab.py`](wg_foc_studio/ui/widgets/calib_tab.py)<br/>按 `hw_rev=0x0500` 自动切换 R5 安全联锁诊断面板（消除 DRV8323RS 误报）、支持一键全套有感参数辨识与完整铭牌回读 |
 | **KPCD Rev4.4 主协议**<br/>(端口 `0x01`/`0x05`/`0x06`/`0x08`/`0x09`) | `WG_FOC/comm/kpcd_protocol.c`<br/>`WG_FOC/comm/kpcd_regmap.h`<br/>`WG_FOC/tests/test_kpcd_protocol.c` | [`kpcd_protocol.py`](wg_foc_studio/protocol/kpcd_protocol.py) / [`kpcd_regmap.py`](wg_foc_studio/protocol/kpcd_regmap.py)<br/>全部官方十六进制测试向量（含 IAP CRC `0xCFB0` 与未命中静音语义）逐字节 100% 向下兼容 |
 | **VOFA+ JustFloat 高速波形**<br/>(尾帧 `0x00 0x00 0x80 0x7F` + 16 路动态信号) | `WG_FOC/comm/scope.c`<br/>`WG_FOC/comm/wg_cdnp.c` (`wg_cdnp_sample_signal`) | [`vofa_scope.py`](wg_foc_studio/protocol/vofa_scope.py)<br/>支持与 `BB,...` 文本穿插时的无损解复用与残包噪声自恢复 |
-| **64 帧故障黑匣子 & DRV8323RS**<br/>(PB10 CSV + `0x12 BLOB` 二进制双通道) | `WG_FOC/app/motor_app.c` (`foc_app_dump_blackbox`)<br/>`WG_FOC/protection/fault.h` (Bit0..14)<br/>`WG_FOC/bsp/cdfoc_v4_drv8323.c` | [`blackbox.py`](wg_foc_studio/protocol/blackbox.py) / [`fault_codes.py`](wg_foc_studio/protocol/fault_codes.py) / [`drv8323.py`](wg_foc_studio/protocol/drv8323.py)<br/>全 15 项故障中文排查 + DRV8323RS `0x00`/`0x01` 实时硬件回传与位级解码 |
+| **64 帧故障黑匣子 & DRV8323RS / R5 联锁**<br/>(PB10 CSV + `0x12 BLOB` 二进制双通道) | `WG_FOC/app/motor_app.c` (`foc_app_dump_blackbox`)<br/>`WG_FOC/protection/fault.h` (Bit0..14)<br/>`WG_FOC/bsp/cdfoc_v4_drv8323.c` | [`blackbox.py`](wg_foc_studio/protocol/blackbox.py) / [`fault_codes.py`](wg_foc_studio/protocol/fault_codes.py) / [`drv8323.py`](wg_foc_studio/protocol/drv8323.py)<br/>全 15 项故障中文排查 + 按板型自适应解码 DRV8323RS `0x00`/`0x01` 与 R5 12 项板级错误码/联锁状态位 |
 | **CAN 8 字节 MIT 关节协议** | `WG_FOC/comm/can_mit.h`<br/>`WG_FOC/comm/can_mit.c` | [`can_mit.py`](wg_foc_studio/protocol/can_mit.py) / [`can_transport.py`](wg_foc_studio/transport/can_transport.py)<br/>大端位拼接与 `0xFC`/`0xFD`/`0xFE` 特殊帧逐比特一致 |
 | **自整定、扫频与实测 Bode 引擎** | `WG_FOC/control/lqr.c`<br/>`WG_FOC/control/adrc.c`<br/>`WG_FOC/control/current_loop.c` | [`autotune.py`](wg_foc_studio/analysis/autotune.py) / [`siggen.py`](wg_foc_studio/analysis/siggen.py) / [`bode.py`](wg_foc_studio/analysis/bode.py)<br/>精确 ZOH + SDA DARE + 极零点 + 陷波 Bode + Chirp 扫频 + Welch 实测闭环 Bode |
 
@@ -124,7 +125,7 @@ pip install -e ".[dev]"
 ### 2. 启动桌面图形界面
 
 ```bash
-# 直接启动（默认选中虚拟单轴仿真，亦可切换【虚拟 3 轴 RS-485】或真实串口）
+# 直接启动（默认选中虚拟单轴仿真，亦可切换【虚拟 WG Dual R5 双轴】、【虚拟 3 轴 RS-485】或真实串口）
 wg-foc-studio
 
 # 或直接自动连接内置虚拟 CDFOC v4.3.1 仿真电机启动
@@ -135,9 +136,12 @@ python -m wg_foc_studio --sim
 
 ### 3. 无界面产测命令行工具 (`wg-foc-cli`)
 
-适用于产线工装、SSH 远程工控机与 CI 自动化验证（**完全零 Qt 依赖**，加 `--port /dev/ttyUSB0 --baud 1000000` 即切至实机）：
+适用于产线工装、SSH 远程工控机与 CI 自动化验证（**完全零 Qt 依赖**，加 `--port /dev/ttyUSB0 --baud 115200` 或 `1000000` 即切至实机）：
 
 ```bash
+wg-foc-cli --sim-r5 scan                                         # 扫描 WG Dual FOC R5 双轴节点 (0x01/0x02)
+wg-foc-cli --sim-r5 diag                                         # 端口 0x13 实时 R5 板级安全联锁与 ISR 诊断
+wg-foc-cli --sim-r5 motor-id                                     # 端口 0x11 一键全套有感参数辨识并打印完整电机铭牌
 wg-foc-cli --sim-multi scan                                      # 广播扫描 3 轴总线全部节点
 wg-foc-cli --sim-multi --mac 0x02 cap                            # 端口 0x10 设备编译能力与 Schema 哈希自发现
 wg-foc-cli --sim diag                                            # 端口 0x13 实时故障、DRV8323RS 与 ISR 耗时诊断
@@ -149,6 +153,7 @@ wg-foc-cli --sim-multi sync --state 3 --targets 0x01:10,0x02:-10,0x03:5  # 3 轴
 wg-foc-cli --sim macro run --builtin                             # 运行全部内置闭环产测验收宏
 wg-foc-cli --sim iap flash app.bin --addr 0x08006000             # 命令行 IAP 擦写读 + 流式 CRC16 烧录
 wg-foc-cli drv8323 0x0601 0x0040                                 # 离线位级解码 DRV8323RS 0x00/0x01 故障字
+wg-foc-cli drv8323 --r5 0 0x000D                                 # 离线解码 WG Dual FOC R5 错误码与联锁状态位
 wg-foc-cli --sim report -o qa_report.html --run-macros           # 一键生成自包含 HTML 调试验收报告
 ```
 

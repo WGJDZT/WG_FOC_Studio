@@ -21,13 +21,23 @@ from wg_foc_studio.protocol import (
     WG_CAP_NOTCH,
     WG_CDNP_PROTO_VER,
     WG_CDNP_SCHEMA_HASH,
+    WG_HW_REV_CDFOC_V4,
+    WG_HW_REV_WG_DUAL_R5,
     WG_RPC_STATE_DONE,
     WG_RPC_TASK_CALIB_FLUX,
     WG_RPC_TASK_CALIB_INERTIA,
     WG_RPC_TASK_CALIB_MOTOR,
+    WG_RPC_TASK_FULL_MOTOR_ID,
     WG_RPC_TASK_RECALC_LQR,
+    WG_SENSOR_TYPE_ABZ_ENCODER,
+    WG_SENSOR_TYPE_DIGITAL_HALL,
+    WG_SENSOR_TYPE_LINEAR_HALL,
+    WG_SENSOR_TYPE_NAMES,
+    WG_SENSOR_TYPE_SPI_ENCODER,
     BlackboxFrame,
+    Drv8323Diagnosis,
     KpcdStreamParser,
+    WgR5BoardDiagnosis,
     build_capability_request,
     build_diag_request,
     build_rpc_start,
@@ -35,6 +45,7 @@ from wg_foc_studio.protocol import (
     build_sync_exec,
     decode_capability,
     decode_diag,
+    decode_hw_driver_status,
     describe_kpcd_frame,
     encode_capability,
     encode_diag,
@@ -47,12 +58,13 @@ from wg_foc_studio.transport import (
     KpcdProtocolError,
     VirtualCdfocTransport,
     VirtualMultiAxisBusTransport,
+    VirtualWgDualR5Transport,
 )
 
 
 def test_schema_hash_matches_firmware_header_and_codecs_roundtrip() -> None:
     """校验 Python 生成的 Schema 哈希与固件头文件一致，并验证全部二进制编解码无损往返。"""
-    assert WG_CDNP_SCHEMA_HASH == 0x893C6FFD
+    assert WG_CDNP_SCHEMA_HASH == 0xB63FCCFD
 
     fw_header = Path(__file__).resolve().parents[2] / "WG_FOC" / "comm" / "wg_cdnp_defs.h"
     if fw_header.is_file():
@@ -282,3 +294,88 @@ def test_wg_cdnp_three_axis_sync_broadcast_and_cli(tmp_path: Path, capsys: pytes
 
     assert cli_main(["--sim-multi", "sync", "--state", "3", "--targets", "0x01:10.0,0x02:-10.0,0x03:5.0"]) == 0
     assert "3 轴预装" in capsys.readouterr().out
+
+
+def test_wg_dual_r5_protocol_diag_motor_id_and_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    """验证 WG Dual FOC R5 标准传感器枚举、板级联锁解码（无 DRV8323 误报）、双轴仿真、FULL_MOTOR_ID 与 CLI。"""
+    # 1. 四类标准传感器枚举无冲突 (0=SPI, 1=LinearHall, 2=ABZ, 3=DigitalHall)
+    assert WG_SENSOR_TYPE_SPI_ENCODER == 0
+    assert WG_SENSOR_TYPE_LINEAR_HALL == 1
+    assert WG_SENSOR_TYPE_ABZ_ENCODER == 2
+    assert WG_SENSOR_TYPE_DIGITAL_HALL == 3
+    assert set(WG_SENSOR_TYPE_NAMES.keys()) == {0, 1, 2, 3}
+
+    # 2. 硬件板型自适应诊断解码：R5 健康状态 (0x0000, 0x000D) 绝不能误报 DRV8323RS 故障！
+    r5_ok = decode_hw_driver_status(WG_HW_REV_WG_DUAL_R5, 0x0000, 0x000D)
+    assert isinstance(r5_ok, WgR5BoardDiagnosis)
+    assert not r5_ok.has_fault
+    assert r5_ok.is_ready_to_arm
+    assert r5_ok.calibrated and (not r5_ok.running) and r5_ok.ntc_ok and r5_ok.bus_ok
+    assert "联锁正常" in r5_ok.format_report_zh()
+
+    r5_ocp = decode_hw_driver_status(WG_HW_REV_WG_DUAL_R5, 9, 0x000D)
+    assert isinstance(r5_ocp, WgR5BoardDiagnosis)
+    assert r5_ocp.has_fault and r5_ocp.err_symbol == "OVERCURRENT"
+
+    drv_flt = decode_hw_driver_status(WG_HW_REV_CDFOC_V4, 0x0601, 0x0040)
+    assert isinstance(drv_flt, Drv8323Diagnosis) and drv_flt.has_fault
+
+    # 3. 虚拟 WG Dual FOC R5 双轴板端到端协议测试
+    bus = VirtualWgDualR5Transport()
+    bus.open()
+    try:
+        client = KpcdClient(bus, target_mac=0x01)
+        found = client.scan_devices()
+        assert [d.mac for d in found] == [0x01, 0x02]
+        assert "wg_dual_r5_A" in found[0].info and "wg_dual_r5_B" in found[1].info
+
+        cap_a = client.query_capability(mac=0x01)
+        cap_b = client.query_capability(mac=0x02)
+        assert cap_a.is_wg_dual_r5 and cap_a.axis_count == 2 and cap_a.elec_sensor_type == WG_SENSOR_TYPE_SPI_ENCODER
+        assert cap_b.is_wg_dual_r5 and cap_b.axis_count == 2 and cap_b.elec_sensor_type == WG_SENSOR_TYPE_ABZ_ENCODER
+        assert "WG Dual R5 · 2轴" in cap_a.summary_badges()
+
+        diag_a = client.query_diag(mac=0x01)
+        assert diag_a.drv8323_reg0 == 0 and diag_a.drv8323_reg1 == 0x000D
+
+        # 端口 0x11 一键全套有感参数辨识 RPC (WG_RPC_TASK_FULL_MOTOR_ID = 9)
+        assert WG_RPC_TASK_FULL_MOTOR_ID == 9
+        client.rpc_start(WG_RPC_TASK_FULL_MOTOR_ID, mac=0x01)
+        st = client.rpc_status(mac=0x01)
+        assert st.state == WG_RPC_STATE_DONE and st.progress_pct == 100
+        assert abs(st.results[0] - 0.50) < 1e-4
+        assert abs(st.results[1] - 0.00045) < 1e-6
+        assert abs(st.results[2] - 0.015) < 1e-5
+        assert abs(st.results[3] - 0.00035) < 1e-6
+
+        # 0xFF 广播 SYNC 同时武装双轴后，R5 联锁位图 bit1 (RUNNING) 应置位为 0x000F
+        assert client.sync_arm_target(KPCD_STATE_SPEED, 15.0, mac=0x01)
+        assert client.sync_arm_target(KPCD_STATE_SPEED, -15.0, mac=0x02)
+        client.sync_exec(seq=11, broadcast=True)
+        assert client.query_diag(mac=0x01).drv8323_reg1 == 0x000F
+        assert client.query_diag(mac=0x02).drv8323_reg1 == 0x000F
+    finally:
+        bus.close()
+
+    # 4. CLI --sim-r5 回归验证 (cap / diag / motor-id / drv8323 --r5)
+    assert cli_main(["--sim-r5", "--mac", "0x02", "cap", "--json"]) == 0
+    r5_cap_json = json.loads(capsys.readouterr().out)
+    assert r5_cap_json["is_wg_dual_r5"] is True
+    assert r5_cap_json["elec_sensor_type"] == WG_SENSOR_TYPE_ABZ_ENCODER
+
+    assert cli_main(["--sim-r5", "diag", "--json"]) == 0
+    r5_diag_json = json.loads(capsys.readouterr().out)
+    assert r5_diag_json["r5_board"]["err_symbol"] == "OK"
+    assert r5_diag_json["r5_board"]["calibrated"] is True
+    assert "DRV8323RS" not in r5_diag_json["hw_driver_report"]
+
+    assert cli_main(["--sim-r5", "motor-id", "--json"]) == 0
+    mid_json = json.loads(capsys.readouterr().out)
+    assert mid_json["ok"] is True
+    assert mid_json["pole_pairs"] == 7
+    assert abs(mid_json["rs_ohm"] - 0.50) < 1e-4
+    assert mid_json["kt_nm_per_a"] > 0.1 and mid_json["kv_rpm_per_v"] > 10.0
+
+    assert cli_main(["drv8323", "--r5", "0", "0x000D"]) == 0
+    assert "板级联锁正常" in capsys.readouterr().out
+

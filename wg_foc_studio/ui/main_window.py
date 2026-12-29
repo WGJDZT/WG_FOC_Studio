@@ -274,6 +274,7 @@ class MainWindow(QMainWindow):
         self.conn_mode_combo = QComboBox()
         self.conn_mode_combo.addItem("虚拟单轴 CDFOC", "sim")
         self.conn_mode_combo.addItem("虚拟 3 轴 RS-485", "sim_multi")
+        self.conn_mode_combo.addItem("虚拟 WG Dual R5 双轴", "sim_r5")
         self.conn_mode_combo.addItem("串口 / RS-485", "serial")
         self.conn_mode_combo.currentIndexChanged.connect(self._on_conn_mode_changed)
         gl1.addWidget(self.conn_mode_combo)
@@ -485,10 +486,24 @@ class MainWindow(QMainWindow):
         self.baud_combo.setEnabled(is_serial)
         self.scope_port_combo.setEnabled(is_serial)
 
+    def _conn_mode_tag(self) -> str:
+        from wg_foc_studio.transport import VirtualWgDualR5Transport
+
+        if isinstance(self.session.virtual_bus, VirtualWgDualR5Transport):
+            return "[R5双轴仿真]"
+        if self.session.virtual_bus is not None:
+            return "[3轴仿真]"
+        if self.session.is_simulated:
+            return "[仿真]"
+        if self.session.capability is not None and self.session.capability.is_wg_dual_r5:
+            return "[R5实机]"
+        return "[实机]"
+
     def _on_mac_changed(self, mac: int) -> None:
         self.session.set_target_mac(mac)
         if self.session.is_connected:
-            tag = "[3轴仿真]" if self.session.virtual_bus is not None else ("[仿真]" if self.session.is_simulated else "[实机]")
+            self.session.refresh_capability()
+            tag = self._conn_mode_tag()
             self.lbl_conn_badge.setText(f"● 已连接 {tag} 0x{mac:02X}")
             self._lbl_side_conn.setText(f"● 在线 {tag} · 0x{mac:02X}")
 
@@ -513,6 +528,11 @@ class MainWindow(QMainWindow):
         try:
             if mode == "sim":
                 self.session.connect_virtual(mac=mac)
+            elif mode == "sim_r5":
+                self.mac_spin.blockSignals(True)
+                self.mac_spin.setValue(0x01)
+                self.mac_spin.blockSignals(False)
+                self.session.connect_virtual_r5()
             elif mode == "sim_multi":
                 self.mac_spin.blockSignals(True)
                 self.mac_spin.setValue(0x01)
@@ -533,7 +553,7 @@ class MainWindow(QMainWindow):
         if connected:
             self.btn_connect.setText(" 断开连接")
             self.btn_connect.setObjectName("warnBtn")
-            tag = "[3轴仿真]" if self.session.virtual_bus is not None else ("[仿真]" if self.session.is_simulated else "[实机]")
+            tag = self._conn_mode_tag()
             mac = self.mac_spin.value()
             self.lbl_conn_badge.setText(f"● 已连接 {tag} 0x{mac:02X}")
             self.lbl_conn_badge.setStyleSheet(

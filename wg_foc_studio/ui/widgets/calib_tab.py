@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -23,11 +24,17 @@ from PySide6.QtWidgets import (
 )
 
 from wg_foc_studio.protocol import (
+    WG_RPC_STATE_DONE,
+    WG_RPC_STATE_ERROR,
+    WG_RPC_STATE_RUNNING,
     WG_RPC_TASK_CALIB_COG,
     WG_RPC_TASK_CALIB_ENC,
     WG_RPC_TASK_CALIB_FLUX,
     WG_RPC_TASK_CALIB_MOTOR,
     WG_RPC_TASK_CALIB_OFFSET,
+    WG_RPC_TASK_FULL_MOTOR_ID,
+    DeviceCapability,
+    RpcStatus,
     TelemetrySnapshot,
     crc16_modbus,
 )
@@ -52,15 +59,20 @@ def format_anticog_c_array(lut: list[int] | np.ndarray, symbol: str = "g_wg_anti
 
 
 class CalibTab(QWidget):
-    """引导现场工程师完成 CDFOC v4.3.1 六步 Bring-up 自校准、齿槽可视化/C数组导出与线性霍尔标定。"""
+    """引导现场工程师完成六步自校准、R5 板端一键有感全套参数辨识、齿槽可视化/C数组导出与线性霍尔标定。"""
 
     def __init__(self, session: StudioSession, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.session = session
         self._step_badges: list[QLabel] = []
         self._current_lut: list[int] = []
+        self._full_id_timer = QTimer(self)
+        self._full_id_timer.setInterval(200)
+        self._full_id_timer.timeout.connect(self._poll_full_motor_id)
         self._build_ui()
         self.session.telemetryUpdated.connect(self._on_telemetry)
+        self.session.capabilityUpdated.connect(self._on_capability)
+        self.session.connectedChanged.connect(self._on_conn_changed)
 
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
@@ -81,6 +93,55 @@ class CalibTab(QWidget):
             "padding: 7px 11px; border-radius: 7px; font-weight: 700;"
         )
         left.addWidget(warn)
+
+        # ---- 板端一键全套有感参数辨识 (WG-CDNP 0x11 FULL_MOTOR_ID = 9) ----
+        full_box = QGroupBox("一键有感全套电机参数辨识（0x11 FULL_MOTOR_ID · 推荐 WG Dual R5）")
+        fl = QVBoxLayout(full_box)
+        fl.setSpacing(6)
+
+        f_btn_row = QHBoxLayout()
+        f_btn_row.setSpacing(6)
+        self.btn_r5_full_id = QPushButton("⚡ 一键有感全套参数辨识")
+        self.btn_r5_full_id.setObjectName("primaryBtn")
+        self.btn_r5_full_id.setToolTip(
+            "下发 WG-CDNP 端口 0x11 FULL_MOTOR_ID(9)：自动串行执行 1024 帧零偏 → Rs/Ls → 极对数与传感器对齐 → 磁链ψf/Kt/KV → 惯量J/B → 写 Flash"
+        )
+        self.btn_r5_full_id.clicked.connect(self.run_full_motor_id)
+        f_btn_row.addWidget(self.btn_r5_full_id, 1)
+
+        self.btn_r5_abort = QPushButton("⏹ 中止")
+        self.btn_r5_abort.setObjectName("warnBtn")
+        self.btn_r5_abort.setEnabled(False)
+        self.btn_r5_abort.clicked.connect(self.abort_full_motor_id)
+        f_btn_row.addWidget(self.btn_r5_abort)
+
+        btn_read_ds = QPushButton("读取铭牌")
+        btn_read_ds.clicked.connect(self.refresh_motor_datasheet)
+        f_btn_row.addWidget(btn_read_ds)
+        fl.addLayout(f_btn_row)
+
+        self.r5_id_progress = QProgressBar()
+        self.r5_id_progress.setRange(0, 100)
+        self.r5_id_progress.setValue(0)
+        self.r5_id_progress.setFormat("待机 — 点击【一键有感全套参数辨识】获取电机全部机电参数")
+        self.r5_id_progress.setStyleSheet(
+            "QProgressBar { background-color: #080E1B; border: 1px solid #1E2E4A; border-radius: 6px; "
+            "text-align: center; color: #F8FAFC; font-weight: 700; height: 20px; }"
+            "QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+            "stop:0 #0284C7, stop:1 #10F5A0); border-radius: 5px; }"
+        )
+        fl.addWidget(self.r5_id_progress)
+
+        self.lbl_motor_datasheet = QLabel(
+            "电机参数铭牌：尚未辨识或读取（支持自动识别未知极对数、方向、Rs、Ld/Lq、ψf、Kt、KV、J、B）"
+        )
+        self.lbl_motor_datasheet.setWordWrap(True)
+        self.lbl_motor_datasheet.setStyleSheet(
+            "background-color: #080E1B; border: 1px solid #1C2B45; border-radius: 6px; "
+            "padding: 6px 9px; color: #A5F3FC; font-size: 11px; font-weight: 600;"
+        )
+        fl.addWidget(self.lbl_motor_datasheet)
+        left.addWidget(full_box)
 
         wiz = QGroupBox("WG_FOC 标准六步自校准与落盘流程")
         wl = QVBoxLayout(wiz)
@@ -543,3 +604,148 @@ class CalibTab(QWidget):
         self.hall_bars[0].setValue(max(0, min(4095, tel.hall_a)))
         self.hall_bars[1].setValue(max(0, min(4095, tel.hall_b)))
         self.hall_bars[2].setValue(max(0, min(4095, tel.hall_c)))
+
+    def _on_capability(self, cap: DeviceCapability | None) -> None:
+        if cap is None:
+            return
+        if cap.is_wg_dual_r5:
+            self.r5_id_progress.setFormat(
+                f"就绪 ({cap.elec_sensor_name}) — 点击【一键有感全套参数辨识】"
+            )
+
+    def _on_conn_changed(self, connected: bool, _info: str) -> None:
+        if not connected and self._full_id_timer.isActive():
+            self._full_id_timer.stop()
+            self.btn_r5_full_id.setEnabled(True)
+            self.btn_r5_abort.setEnabled(False)
+
+    def run_full_motor_id(self) -> bool:
+        """经 WG-CDNP v2 端口 0x11 下发 WG_RPC_TASK_FULL_MOTOR_ID (9) 启动板端全套有感参数辨识。"""
+        if self.session.client is None or not self.session.is_connected:
+            self._log("⚠ 请先连接驱动板或虚拟仿真后端。")
+            return False
+        try:
+            self.session.client.rpc_start(WG_RPC_TASK_FULL_MOTOR_ID)
+        except Exception as exc:
+            self._log(f"❌ 启动一键全套参数辨识失败 (0x11 FULL_MOTOR_ID): {exc}")
+            self.session.errorOccurred.emit(f"启动全套参数辨识失败: {exc}")
+            return False
+
+        self.btn_r5_full_id.setEnabled(False)
+        self.btn_r5_abort.setEnabled(True)
+        self.r5_id_progress.setValue(5)
+        self.r5_id_progress.setFormat("板端正在执行全自动有感参数辨识... %p%")
+        self._log("⚡ [0x11 FULL_MOTOR_ID] 已下发一键全套有感参数辨识指令，正在实时追踪板端流水线进度...")
+        # 立即查询一次状态：虚拟仿真后端可一次完成，实机板端则转入 200 ms 非阻塞轮询
+        self._poll_full_motor_id()
+        if not self.btn_r5_full_id.isEnabled() and not self._full_id_timer.isActive():
+            self._full_id_timer.start()
+        return True
+
+    def abort_full_motor_id(self) -> None:
+        """经端口 0x11 ABORT 安全中止板端参数辨识流水线并关断功率级。"""
+        self._full_id_timer.stop()
+        self.btn_r5_full_id.setEnabled(True)
+        self.btn_r5_abort.setEnabled(False)
+        if self.session.client is not None and self.session.is_connected:
+            try:
+                self.session.client.rpc_abort()
+            except Exception as exc:
+                self._log(f"⚠ 中止请求异常: {exc}")
+        self.r5_id_progress.setValue(0)
+        self.r5_id_progress.setFormat("已安全中止参数辨识并关断逆变桥")
+        self._log("⏹ [0x11 ABORT] 已中止一键参数辨识并关断功率级。")
+
+    def _poll_full_motor_id(self) -> None:
+        if self.session.client is None or not self.session.is_connected:
+            self._full_id_timer.stop()
+            self.btn_r5_full_id.setEnabled(True)
+            self.btn_r5_abort.setEnabled(False)
+            return
+        try:
+            st = self.session.client.rpc_status()
+        except Exception as exc:
+            self._full_id_timer.stop()
+            self.btn_r5_full_id.setEnabled(True)
+            self.btn_r5_abort.setEnabled(False)
+            self._log(f"❌ 轮询 FULL_MOTOR_ID 状态失败: {exc}")
+            return
+
+        self.r5_id_progress.setValue(max(0, min(100, st.progress_pct)))
+        if st.state == WG_RPC_STATE_RUNNING:
+            self.r5_id_progress.setFormat(f"板端辨识执行中 ({st.progress_pct}%) — 零偏/Rs-Ls/对齐/磁链/惯量")
+            return
+        self._full_id_timer.stop()
+        self.btn_r5_full_id.setEnabled(True)
+        self.btn_r5_abort.setEnabled(False)
+        self._finish_full_motor_id(st)
+
+    def _finish_full_motor_id(self, st: RpcStatus) -> None:
+        if st.state == WG_RPC_STATE_DONE:
+            self.r5_id_progress.setValue(100)
+            self.r5_id_progress.setFormat("✅ 一键全套有感参数辨识完成 (100%) — 已同步至电机模型")
+            for idx in (0, 1, 2, 3, 5):
+                self._mark_step(idx, True)
+            rs, ld, flux, inertia_j = st.results
+            self._log(
+                f"✅ [0x11 FULL_MOTOR_ID] 板端全套参数辨识成功："
+                f"Rs={rs:.4f} Ω, Ld={ld * 1e3:.3f} mH, ψf={flux * 1e3:.3f} mWb, J={inertia_j * 1e6:.1f} μkg·m²"
+            )
+            self.refresh_motor_datasheet()
+            self.session.statusMessage.emit("一键有感全套参数辨识完成，电机参数已回读")
+        elif st.state == WG_RPC_STATE_ERROR:
+            self.r5_id_progress.setFormat(f"❌ 参数辨识失败 (err_code={st.err_code})")
+            self._log(f"❌ [0x11 FULL_MOTOR_ID] 板端辨识中止，错误码 err_code={st.err_code}（请查看仪表盘联锁状态）。")
+            self.session.errorOccurred.emit(f"一键参数辨识失败 (err_code={st.err_code})")
+        else:
+            self.r5_id_progress.setFormat(f"状态: {st.state_name}")
+
+    def refresh_motor_datasheet(self) -> dict[str, float | int | str]:
+        """从 WG-CDNP 0x0500..0x052F 扩展 SI 寄存器与 bias_encoder 回读完整电机机电铭牌参数。"""
+        if self.session.client is None or not self.session.is_connected:
+            self._log("⚠ 请先连接驱动板或虚拟仿真后端。")
+            return {}
+        c = self.session.client
+        try:
+            pole_pairs = int(c.read_register("wg_pole_pairs"))
+            rs_ohm = float(c.read_register("wg_rs_nominal"))
+            ld_h = float(c.read_register("wg_ld_h"))
+            lq_h = float(c.read_register("wg_lq_h"))
+            flux_wb = float(c.read_register("wg_flux_wb"))
+            inertia_j = float(c.read_register("wg_inertia_j"))
+            damping_b = float(c.read_register("wg_damping_b"))
+            bias_enc = int(c.read_register("bias_encoder"))
+        except Exception as exc:
+            self._log(f"❌ 回读电机铭牌寄存器失败: {exc}")
+            return {}
+
+        kt = 1.5 * pole_pairs * flux_wb
+        denom = 2.0 * math.pi * math.sqrt(3.0) * pole_pairs * flux_wb
+        kv = (60.0 / denom) if denom > 1e-9 else 0.0
+        sensor_txt = (
+            self.session.capability.elec_sensor_name
+            if self.session.capability is not None
+            else f"sensor={int(c.read_register('wg_elec_sensor_type'))}"
+        )
+        summary = (
+            f"📋 电机铭牌 [{sensor_txt}]  |  极对数 Np={pole_pairs}  |  bias_encoder={bias_enc} cnt\n"
+            f"Rs={rs_ohm:.4f} Ω  |  Ld/Lq={ld_h * 1e3:.3f}/{lq_h * 1e3:.3f} mH  |  "
+            f"ψf={flux_wb * 1e3:.3f} mWb  |  Kt={kt:.4f} N·m/A  |  KV≈{kv:.1f} RPM/V\n"
+            f"惯量 J={inertia_j * 1e6:.1f} μkg·m²  |  阻尼 B={damping_b * 1e3:.3f} mN·m·s/rad"
+        )
+        self.lbl_motor_datasheet.setText(summary)
+        self._log(summary)
+        return {
+            "sensor": sensor_txt,
+            "pole_pairs": pole_pairs,
+            "bias_encoder": bias_enc,
+            "rs_ohm": rs_ohm,
+            "ld_h": ld_h,
+            "lq_h": lq_h,
+            "flux_wb": flux_wb,
+            "kt_nm_per_a": kt,
+            "kv_rpm_per_v": kv,
+            "inertia_j": inertia_j,
+            "damping_b": damping_b,
+        }
+

@@ -73,6 +73,7 @@ from wg_foc_studio.protocol import (
     WG_CAP_FLOAT,
     WG_CAP_FLUX_OBS,
     WG_CAP_FLYING_START,
+    WG_CAP_HALL,
     WG_CAP_HARMONIC_PR,
     WG_CAP_HFI,
     WG_CAP_LINEAR_HALL,
@@ -97,6 +98,8 @@ from wg_foc_studio.protocol import (
     WG_CDNP_SCHEMA_HASH,
     WG_CTRL_PATH_IDS,
     WG_EXT_REGISTERS,
+    WG_HW_REV_CDFOC_V4,
+    WG_HW_REV_WG_DUAL_R5,
     WG_RPC_CMD_ABORT,
     WG_RPC_CMD_START,
     WG_RPC_CMD_STATUS,
@@ -108,6 +111,7 @@ from wg_foc_studio.protocol import (
     WG_RPC_TASK_CALIB_INERTIA,
     WG_RPC_TASK_CALIB_MOTOR,
     WG_RPC_TASK_CALIB_OFFSET,
+    WG_RPC_TASK_FULL_MOTOR_ID,
     WG_RPC_TASK_NONE,
     WG_RPC_TASK_REARM_BB,
     WG_RPC_TASK_RECALC_LQR,
@@ -127,6 +131,7 @@ from wg_foc_studio.protocol import (
     WG_SCOPE_SIG_UD_OUT,
     WG_SCOPE_SIG_UQ_OUT,
     WG_SCOPE_SIG_VBUS,
+    WG_SENSOR_TYPE_SPI_ENCODER,
     WG_SYNC_CMD_ARM_TARGET,
     WG_SYNC_CMD_DISARM,
     WG_SYNC_CMD_EXEC_SYNC,
@@ -239,15 +244,35 @@ class _QueueByteTransport(AbstractByteTransport):
 
 
 class VirtualCdfocTransport(AbstractByteTransport):
-    """虚拟 CDFOC v4.3.1 (STM32G431 + DRV8323RS + TLE5014 + CDCTL01A) 完整仿真后端。"""
+    """高保真虚拟 FOC + PMSM 仿真驱动后端（默认 CDFOC v4.3.1，支持参数化模拟 WG Dual FOC R5）。"""
 
-    def __init__(self, mac: int = KPCD_MAC_SLAVE_DEFAULT, ctrl_path: str = "CASCADE_PID") -> None:
+    def __init__(
+        self,
+        mac: int = KPCD_MAC_SLAVE_DEFAULT,
+        ctrl_path: str = "CASCADE_PID",
+        *,
+        hw_rev: int = WG_HW_REV_CDFOC_V4,
+        axis_count: int = 1,
+        elec_sensor_type: int = WG_SENSOR_TYPE_SPI_ENCODER,
+        info_str: str | None = None,
+        board_label: str | None = None,
+        pole_pairs: int = 7,
+        rs: float = 0.24,
+        ls: float = 0.00022,
+        flux: float = 0.012,
+        inertia_j: float = 1.6e-4,
+        damping_b: float = 2.5e-4,
+    ) -> None:
         self._mac = mac & 0xFF
         self._baud = 1000000
         self._ctrl_path = ctrl_path
         self._ctrl_path_id = WG_CTRL_PATH_IDS.get(ctrl_path, 1)
-        self._feature_bits = _SIM_DEFAULT_FEATURES
-        self._info_str = (
+        self._hw_rev = hw_rev & 0xFFFF
+        self._axis_count = max(1, int(axis_count))
+        self._elec_sensor_type = int(elec_sensor_type) & 0xFF
+        self._board_label = board_label
+        self._feature_bits = _SIM_DEFAULT_FEATURES | (WG_CAP_HALL if self._hw_rev == WG_HW_REV_WG_DUAL_R5 else 0)
+        self._info_str = info_str or (
             f"M: cdfoc_v4_sim; HW: v4.3.1; ENC: TLE5014; BUS: CDCTL01A; PATH: {ctrl_path}; SW: WG_FOC"
         )
         self._open = False
@@ -272,6 +297,15 @@ class VirtualCdfocTransport(AbstractByteTransport):
 
         # WG-CDNP v2 稀疏扩展 SI 寄存器存储与出厂默认表 (0x0500..0x073F)
         self._ext_dfts: dict[int, int | float] = {r.offset: r.default for r in WG_EXT_REGISTERS}
+        self._ext_dfts[0x0500] = int(pole_pairs)
+        self._ext_dfts[0x0502] = self._elec_sensor_type
+        self._ext_dfts[0x0504] = float(rs)
+        self._ext_dfts[0x050C] = float(rs)
+        self._ext_dfts[0x0510] = float(ls)
+        self._ext_dfts[0x0514] = float(ls)
+        self._ext_dfts[0x0518] = float(flux)
+        self._ext_dfts[0x0528] = float(inertia_j)
+        self._ext_dfts[0x052C] = float(damping_b)
         self._ext_regs: dict[int, int | float] = dict(self._ext_dfts)
 
         # 256 KB 虚拟 IAP Flash
@@ -280,13 +314,13 @@ class VirtualCdfocTransport(AbstractByteTransport):
         self.reboot_count = 0
 
         # PMSM 连续物理状态
-        self.pole_pairs = 7
-        self.rs = 0.24
-        self.ls = 0.00022
-        self.flux = 0.012
+        self.pole_pairs = int(pole_pairs)
+        self.rs = float(rs)
+        self.ls = float(ls)
+        self.flux = float(flux)
         self.kt = 1.5 * self.pole_pairs * self.flux
-        self.inertia_j = 1.6e-4
-        self.damping_b = 2.5e-4
+        self.inertia_j = float(inertia_j)
+        self.damping_b = float(damping_b)
         self.vbus = 24.0
         self.ibus_a = 0.0
         self.temp_mos = 29.5
@@ -307,6 +341,8 @@ class VirtualCdfocTransport(AbstractByteTransport):
         self._fault_mask = 0
         self._drv8323_reg0 = 0
         self._drv8323_reg1 = 0
+        self._r5_calibrated = True
+        self._r5_err = 0
         self._sim_time = 0.0
         self._isr_avg_us, self._isr_max_us = _SIM_ISR_TIMING_BY_PATH.get(ctrl_path, (14, 19))
 
@@ -353,6 +389,10 @@ class VirtualCdfocTransport(AbstractByteTransport):
 
     @property
     def name(self) -> str:
+        if self._board_label:
+            return self._board_label
+        if self._hw_rev == WG_HW_REV_WG_DUAL_R5:
+            return f"Virtual WG Dual FOC R5 (MAC=0x{self._mac:02X}, {self._ctrl_path})"
         return f"Virtual CDFOC v4.3.1 (MAC=0x{self._mac:02X}, {self._ctrl_path})"
 
     def open(self) -> None:
@@ -386,10 +426,21 @@ class VirtualCdfocTransport(AbstractByteTransport):
         drv_reg0: int | None = None,
         drv_reg1: int | None = None,
     ) -> None:
-        """向虚拟驱动板注入指定 32 位故障（如 DRV8323RS 预驱故障/过流），自动触发 64 帧黑匣子冻结！"""
+        """向虚拟驱动板注入指定 32 位故障（CDFOC 为 DRV8323RS，R5 为板级联锁码），自动触发 64 帧黑匣子冻结！"""
         with self._lock:
             self._fault_mask |= fault_bit_mask
-            if fault_bit_mask & (1 << 11):
+            if self._hw_rev == WG_HW_REV_WG_DUAL_R5:
+                if drv_reg0 is not None:
+                    self._r5_err = drv_reg0 & 0xFFFF
+                elif fault_bit_mask & (1 << 0):
+                    self._r5_err = 9  # BSP_WG_R5_ERR_OVERCURRENT
+                elif fault_bit_mask & (1 << 2):
+                    self._r5_err = 4  # BSP_WG_R5_ERR_BAD_BUS
+                elif fault_bit_mask & (1 << 11):
+                    self._r5_err = 10  # BSP_WG_R5_ERR_TRIPPED
+                else:
+                    self._r5_err = 10
+            elif fault_bit_mask & (1 << 11):
                 self._drv8323_reg0 = 0x0601 if drv_reg0 is None else (drv_reg0 & 0xFFFF)
                 self._drv8323_reg1 = 0x0040 if drv_reg1 is None else (drv_reg1 & 0xFFFF)
             elif drv_reg0 is not None or drv_reg1 is not None:
@@ -808,16 +859,16 @@ class VirtualCdfocTransport(AbstractByteTransport):
         return DeviceCapability(
             proto_ver=WG_CDNP_PROTO_VER,
             ctrl_path_id=self._ctrl_path_id,
-            elec_sensor_type=int(self._ext_regs.get(0x0502, 0)),
+            elec_sensor_type=int(self._ext_regs.get(0x0502, self._elec_sensor_type)),
             feature_bits=self._feature_bits,
             schema_hash=WG_CDNP_SCHEMA_HASH,
             fast_loop_hz=20000,
             medium_loop_hz=1000,
-            axis_count=1,
+            axis_count=self._axis_count,
             blackbox_depth=64,
             anticog_lut_size=len(self.anticog_lut),
             enc_inl_lut_size=len(self.enc_inl_lut),
-            hw_rev=0x0431,
+            hw_rev=self._hw_rev,
             ext_reg_start=WG_CDNP_EXT_REG_BASE,
             ext_reg_end=WG_CDNP_EXT_REG_END,
         )
@@ -825,12 +876,26 @@ class VirtualCdfocTransport(AbstractByteTransport):
     def _build_diag_unlocked(self) -> DiagSnapshot:
         bb_frames = self._bb_frozen if self._bb_state == 2 else list(self._bb_ring)
         derate = 1.0 if self.temp_motor < 85.0 else max(0.25, 1.0 - (self.temp_motor - 85.0) / 30.0)
+        if self._hw_rev == WG_HW_REV_WG_DUAL_R5:
+            reg0 = self._r5_err & 0xFFFF
+            reg1 = 0
+            if self._r5_calibrated:
+                reg1 |= 1 << 0
+            if self._mem[0x0400] != 0 and self._fault_mask == 0:
+                reg1 |= 1 << 1
+            if self.temp_mos < 75.0:
+                reg1 |= 1 << 2
+            if 10.5 <= self.vbus <= 25.5 and not (self._fault_mask & (1 << 2)):
+                reg1 |= 1 << 3
+        else:
+            reg0 = self._drv8323_reg0
+            reg1 = self._drv8323_reg1
         return DiagSnapshot(
             active_faults=self._fault_mask,
             latched_faults=self._fault_mask,
             warn_flags=int(self._mem[0x0403]),
-            drv8323_reg0=self._drv8323_reg0,
-            drv8323_reg1=self._drv8323_reg1,
+            drv8323_reg0=reg0,
+            drv8323_reg1=reg1,
             fsm_state=3 if self._fault_mask else (2 if self._mem[0x0400] != 0 else 1),
             ctrl_mode=int(self._mem[0x0400]),
             bb_state=self._bb_state,
@@ -868,18 +933,20 @@ class VirtualCdfocTransport(AbstractByteTransport):
                 WG_RPC_TASK_CALIB_COG,
                 WG_RPC_TASK_CALIB_INERTIA,
                 WG_RPC_TASK_RECALC_LQR,
+                WG_RPC_TASK_FULL_MOTOR_ID,
             ):
                 self._rpc_task_id = task_id
                 self._rpc_state = WG_RPC_STATE_DONE
                 self._rpc_progress = 100
                 self._rpc_err = 0
                 if task_id == WG_RPC_TASK_CALIB_OFFSET:
+                    self._r5_calibrated = True
                     self._rpc_results = (2047.5, 2048.1, 2047.9, 0.0)
                 elif task_id == WG_RPC_TASK_CALIB_MOTOR:
                     self._rpc_results = (self.rs, self.ls, self.ls, 0.0)
                 elif task_id == WG_RPC_TASK_CALIB_ENC:
                     struct.pack_into("<H", self._mem, 0x00F2, 12345)
-                    self._rpc_results = (12345 * COUNTS_TO_RAD, 1.0, 0.0, 0.0)
+                    self._rpc_results = (12345 * COUNTS_TO_RAD, 1.0, float(self.pole_pairs), 0.0)
                 elif task_id == WG_RPC_TASK_CALIB_FLUX:
                     self._rpc_results = (self.flux, self.kt, 0.0, 0.0)
                 elif task_id == WG_RPC_TASK_CALIB_COG:
@@ -898,6 +965,21 @@ class VirtualCdfocTransport(AbstractByteTransport):
                         float(self._ext_regs.get(0x054C, 4.2)),
                         self.inertia_j / max(self.kt, 1e-6),
                     )
+                elif task_id == WG_RPC_TASK_FULL_MOTOR_ID:
+                    self._r5_calibrated = True
+                    self._mem[0x0400] = KPCD_STATE_IDLE
+                    struct.pack_into("<H", self._mem, 0x00F2, 12800)
+                    self._ext_regs[0x0500] = self.pole_pairs
+                    self._ext_regs[0x0504] = self.rs
+                    self._ext_regs[0x050C] = self.rs
+                    self._ext_regs[0x0510] = self.ls
+                    self._ext_regs[0x0514] = self.ls
+                    self._ext_regs[0x0518] = self.flux
+                    self._ext_regs[0x0528] = self.inertia_j
+                    self._ext_regs[0x052C] = self.damping_b
+                    self.saved_flash_count += 1
+                    self._mem[0x000D] = 1
+                    self._rpc_results = (self.rs, self.ls, self.flux, self.inertia_j)
                 self._reply(f.src_mac, WG_CDNP_PORT_RPC, f.src_port, bytes((0, task_id)))
                 return
             self._reply(f.src_mac, WG_CDNP_PORT_RPC, f.src_port, bytes((1, task_id)))
@@ -1261,6 +1343,7 @@ class VirtualCdfocTransport(AbstractByteTransport):
             self._fault_mask = 0
             self._drv8323_reg0 = 0
             self._drv8323_reg1 = 0
+            self._r5_err = 0
             self._mem[0x0402] = 0
         if overlaps(0x03FE, 1):
             cmd = self._mem[0x03FE]

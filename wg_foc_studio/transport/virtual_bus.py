@@ -107,3 +107,70 @@ class VirtualMultiAxisBusTransport(AbstractByteTransport):
             if time.monotonic() >= deadline:
                 return b""
             time.sleep(0.002)
+
+
+class VirtualWgDualR5Transport(VirtualMultiAxisBusTransport):
+    """WG Dual FOC R5 (AT32F435RGT7 双轴隔离驱动板) 共享单口双 MAC 虚拟仿真后端。
+
+    精确复现 WG_FOC/bsp/wg_dual_r5 实机拓扑：
+    - 单物理口 (USB-C USART6 / RS-485 CDCTL01A) 路由双轴单播 MAC 0x01 / 0x02 与广播 0xFF；
+    - 轴 A (MAC 0x01)：SPI 绝对磁编码器 (AS5047P, sensor_type=0)，7 极对、Rs=0.50 Ω、Ls=0.45 mH、ψf=15 mWb；
+    - 轴 B (MAC 0x02)：ABZ 正交增量编码器 (sensor_type=2)，4 极对、Rs=0.60 Ω、Ls=0.50 mH、ψf=18 mWb；
+    - 端口 0x10 CAPABILITY 报告 hw_rev=0x0500、axis_count=2；
+    - 端口 0x13 DIAG 报告 R5 板级错误码与联锁状态位图 (reg0=0, reg1=0x0D/0x0F)；
+    - 端口 0x11 支持一键全套有感参数辨识 RPC (WG_RPC_TASK_FULL_MOTOR_ID=9)。
+    """
+
+    def __init__(
+        self,
+        *,
+        mac_a: int = 0x01,
+        mac_b: int = 0x02,
+        ctrl_path: str = "CASCADE_PID",
+    ) -> None:
+        from wg_foc_studio.protocol import (
+            WG_HW_REV_WG_DUAL_R5,
+            WG_SENSOR_TYPE_ABZ_ENCODER,
+            WG_SENSOR_TYPE_SPI_ENCODER,
+        )
+
+        self._lock = threading.RLock()
+        self._open = False
+        node_a = VirtualCdfocTransport(
+            mac=mac_a,
+            ctrl_path=ctrl_path,
+            hw_rev=WG_HW_REV_WG_DUAL_R5,
+            axis_count=2,
+            elec_sensor_type=WG_SENSOR_TYPE_SPI_ENCODER,
+            info_str=f"M: wg_dual_r5_A; HW: R5; MCU: AT32F435; FB: SPI-ENC; BUS: USB-USART6; PATH: {ctrl_path}",
+            board_label=f"WG Dual FOC R5 Axis A (MAC=0x{mac_a & 0xFF:02X})",
+            pole_pairs=7,
+            rs=0.50,
+            ls=0.00045,
+            flux=0.015,
+            inertia_j=0.00035,
+            damping_b=0.00025,
+        )
+        node_b = VirtualCdfocTransport(
+            mac=mac_b,
+            ctrl_path=ctrl_path,
+            hw_rev=WG_HW_REV_WG_DUAL_R5,
+            axis_count=2,
+            elec_sensor_type=WG_SENSOR_TYPE_ABZ_ENCODER,
+            info_str=f"M: wg_dual_r5_B; HW: R5; MCU: AT32F435; FB: ABZ; BUS: USB-USART6; PATH: {ctrl_path}",
+            board_label=f"WG Dual FOC R5 Axis B (MAC=0x{mac_b & 0xFF:02X})",
+            pole_pairs=4,
+            rs=0.60,
+            ls=0.00050,
+            flux=0.018,
+            inertia_j=0.00030,
+            damping_b=0.00020,
+        )
+        self._nodes = {(mac_a & 0xFF): node_a, (mac_b & 0xFF): node_b}
+        self._active_scope_mac = mac_a & 0xFF
+
+    @property
+    def name(self) -> str:
+        macs = ",".join(f"0x{m:02X}" for m in sorted(self._nodes))
+        return f"Virtual WG Dual FOC R5 (USB-C/RS-485) [{macs}]"
+

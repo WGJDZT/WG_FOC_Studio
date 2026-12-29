@@ -26,6 +26,7 @@ from wg_foc_studio.transport import (
     SerialByteTransport,
     VirtualCdfocTransport,
     VirtualMultiAxisBusTransport,
+    VirtualWgDualR5Transport,
 )
 
 
@@ -116,6 +117,20 @@ class StudioSession(QObject):
         """一键连接内置 3 轴共享虚拟 RS-485/CDBUS 总线（MAC 0x01/0x02/0x03，免硬件体验多轴切换与广播急停）。"""
         self.disconnect()
         bus = VirtualMultiAxisBusTransport()
+        bus.open()
+        self.virtual_bus = bus
+        self.virtual_sim = bus.active_node
+        self.transport = bus
+        first_mac = bus.node_macs[0]
+        self.client = KpcdClient(bus, target_mac=first_mac)
+        self._wire_client_listeners()
+        self._start_scope_reader(bus.scope_transport)
+        self._post_connect_handshake()
+
+    def connect_virtual_r5(self, ctrl_path: str = "CASCADE_PID") -> None:
+        """一键连接内置 WG Dual FOC R5 双轴虚拟板（MAC 0x01 轴 A SPI 磁编 / MAC 0x02 轴 B ABZ，hw_rev=0x0500）。"""
+        self.disconnect()
+        bus = VirtualWgDualR5Transport(ctrl_path=ctrl_path)
         bus.open()
         self.virtual_bus = bus
         self.virtual_sim = bus.active_node

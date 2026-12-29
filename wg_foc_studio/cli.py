@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import sys
+import time
 from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
@@ -30,8 +32,15 @@ from wg_foc_studio.protocol import (
     KPCD_REGISTERS,
     REG_BY_NAME,
     WG_CDNP_SCHEMA_HASH,
+    WG_RPC_STATE_DONE,
+    WG_RPC_STATE_ERROR,
+    WG_RPC_STATE_RUNNING,
+    WG_RPC_TASK_FULL_MOTOR_ID,
+    WgR5BoardDiagnosis,
     crc16_modbus,
     decode_drv8323_status,
+    decode_hw_driver_status,
+    decode_wg_r5_board_status,
     format_foc_fault_summary,
     format_reg_physical,
 )
@@ -43,6 +52,7 @@ from wg_foc_studio.transport import (
     SerialByteTransport,
     VirtualCdfocTransport,
     VirtualMultiAxisBusTransport,
+    VirtualWgDualR5Transport,
 )
 
 
@@ -52,8 +62,11 @@ def _parse_int(text: str) -> int:
 
 @contextlib.contextmanager
 def _open_client(args: argparse.Namespace) -> Iterator[tuple[KpcdClient, AbstractByteTransport]]:
-    if args.sim_multi:
-        tr: AbstractByteTransport = VirtualMultiAxisBusTransport()
+    if getattr(args, "sim_r5", False):
+        tr: AbstractByteTransport = VirtualWgDualR5Transport()
+        default_mac = 0x01 if args.mac is None else args.mac
+    elif args.sim_multi:
+        tr = VirtualMultiAxisBusTransport()
         default_mac = 0x01 if args.mac is None else args.mac
     elif args.sim or not args.port:
         default_mac = 0xFE if args.mac is None else args.mac
@@ -208,7 +221,7 @@ def _cmd_iap(args: argparse.Namespace) -> int:
 def _cmd_drv8323(args: argparse.Namespace) -> int:
     r0 = _parse_int(args.reg0)
     r1 = _parse_int(args.reg1) if args.reg1 else 0
-    diag = decode_drv8323_status(r0, r1)
+    diag = decode_wg_r5_board_status(r0, r1) if getattr(args, "r5", False) else decode_drv8323_status(r0, r1)
     print(diag.format_report_zh())
     return 0
 
@@ -218,7 +231,10 @@ def _cmd_cap(args: argparse.Namespace) -> int:
         cap = client.query_capability()
         if args.json:
             data = asdict(cap)
+            data["board_name"] = cap.board_name
+            data["is_wg_dual_r5"] = cap.is_wg_dual_r5
             data["ctrl_path_name"] = cap.ctrl_path_name
+            data["elec_sensor_name"] = cap.elec_sensor_name
             data["precision"] = cap.precision_label
             data["schema_matches"] = cap.schema_matches
             data["features"] = cap.enabled_feature_names()
@@ -226,7 +242,7 @@ def _cmd_cap(args: argparse.Namespace) -> int:
         else:
             match_txt = "匹配" if cap.schema_matches else f"不匹配 (期望 0x{WG_CDNP_SCHEMA_HASH:08X})"
             print(
-                f"MAC=0x{client.target_mac:02X} | WG-CDNP {cap.proto_ver_str} | HW={cap.hw_rev_str}\n"
+                f"MAC=0x{client.target_mac:02X} | WG-CDNP {cap.proto_ver_str} | HW={cap.hw_rev_str} ({cap.board_name})\n"
                 f"  控制路径: {cap.ctrl_path_name} | 数值内核: {cap.precision_label} | 传感器: {cap.elec_sensor_name}\n"
                 f"  环路频率: 快环 {cap.fast_loop_hz} Hz / 中环 {cap.medium_loop_hz} Hz | 轴数={cap.axis_count}\n"
                 f"  表深度: 黑匣子={cap.blackbox_depth}帧, 齿槽={cap.anticog_lut_size}点, INL={cap.enc_inl_lut_size}点\n"
@@ -238,11 +254,21 @@ def _cmd_cap(args: argparse.Namespace) -> int:
 
 def _cmd_diag(args: argparse.Namespace) -> int:
     with _open_client(args) as (client, _tr):
+        hw_rev: int | None = None
+        try:
+            hw_rev = client.query_capability().hw_rev
+        except Exception:
+            hw_rev = None
         d = client.query_diag()
+        hw_diag = decode_hw_driver_status(hw_rev, d.drv8323_reg0, d.drv8323_reg1)
         if args.json:
             data = asdict(d)
+            data["hw_rev"] = hw_rev
             data["fault_summary"] = format_foc_fault_summary(d.latched_faults)
             data["bb_state_name"] = d.bb_state_name
+            data["hw_driver_report"] = hw_diag.format_report_zh()
+            if isinstance(hw_diag, WgR5BoardDiagnosis):
+                data["r5_board"] = asdict(hw_diag)
             print(json.dumps(data, ensure_ascii=False, indent=2))
         else:
             print(
@@ -253,11 +279,88 @@ def _cmd_diag(args: argparse.Namespace) -> int:
                 f"  故障: active=0x{d.active_faults:08X} latched=0x{d.latched_faults:08X} "
                 f"({format_foc_fault_summary(d.latched_faults)})"
             )
-            if d.drv8323_reg0 or d.drv8323_reg1:
-                drv = decode_drv8323_status(d.drv8323_reg0, d.drv8323_reg1)
-                print(drv.format_report_zh())
+            if isinstance(hw_diag, WgR5BoardDiagnosis):
+                print(hw_diag.format_report_zh())
+            elif d.drv8323_reg0 or d.drv8323_reg1:
+                print(hw_diag.format_report_zh())
             else:
                 print("  DRV8323RS SPI: 0x00=0x0000, 0x01=0x0000 (正常无预驱故障)")
+        return 0
+
+
+def _cmd_motor_id(args: argparse.Namespace) -> int:
+    with _open_client(args) as (client, _tr):
+        cap = None
+        try:
+            cap = client.query_capability()
+        except Exception:
+            cap = None
+        client.rpc_start(WG_RPC_TASK_FULL_MOTOR_ID)
+        deadline = time.monotonic() + max(1.0, float(args.timeout_id))
+        last_pct = -1
+        while True:
+            st = client.rpc_status()
+            if not args.json and st.progress_pct != last_pct and st.state == WG_RPC_STATE_RUNNING:
+                print(f"  [进度 {st.progress_pct:3d}%] {st.task_name} ({st.state_name})")
+                last_pct = st.progress_pct
+            if st.state == WG_RPC_STATE_DONE:
+                break
+            if st.state == WG_RPC_STATE_ERROR:
+                if args.json:
+                    print(json.dumps({"ok": False, "err_code": st.err_code, "state": st.state_name}, ensure_ascii=False))
+                else:
+                    print(f"❌ 一键有感参数辨识失败: err_code={st.err_code}", file=sys.stderr)
+                return 1
+            if time.monotonic() >= deadline:
+                try:
+                    client.rpc_abort()
+                except Exception:
+                    pass
+                print("❌ 参数辨识超时，已下发 0x11 ABORT 关断功率级。", file=sys.stderr)
+                return 1
+            time.sleep(max(0.05, float(args.poll_interval)))
+
+        pole_pairs = int(client.read_register("wg_pole_pairs"))
+        rs_ohm = float(client.read_register("wg_rs_nominal"))
+        ld_h = float(client.read_register("wg_ld_h"))
+        lq_h = float(client.read_register("wg_lq_h"))
+        flux_wb = float(client.read_register("wg_flux_wb"))
+        inertia_j = float(client.read_register("wg_inertia_j"))
+        damping_b = float(client.read_register("wg_damping_b"))
+        bias_enc = int(client.read_register("bias_encoder"))
+        kt = 1.5 * pole_pairs * flux_wb
+        denom = 2.0 * math.pi * math.sqrt(3.0) * pole_pairs * flux_wb
+        kv = (60.0 / denom) if denom > 1e-9 else 0.0
+        sensor_name = cap.elec_sensor_name if cap is not None else f"sensor={int(client.read_register('wg_elec_sensor_type'))}"
+        board_name = cap.board_name if cap is not None else "WG_FOC"
+
+        payload = {
+            "ok": True,
+            "mac": f"0x{client.target_mac:02X}",
+            "board": board_name,
+            "sensor": sensor_name,
+            "pole_pairs": pole_pairs,
+            "bias_encoder": bias_enc,
+            "rs_ohm": rs_ohm,
+            "ld_h": ld_h,
+            "lq_h": lq_h,
+            "flux_wb": flux_wb,
+            "kt_nm_per_a": kt,
+            "kv_rpm_per_v": kv,
+            "inertia_j": inertia_j,
+            "damping_b": damping_b,
+            "rpc_results": list(st.results),
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"✅ 一键有感参数辨识完成 | MAC=0x{client.target_mac:02X} | {board_name} | 传感器: {sensor_name}\n"
+                f"  极对数 Np = {pole_pairs} | bias_encoder = {bias_enc} cnt\n"
+                f"  Rs = {rs_ohm:.4f} Ω | Ld = {ld_h * 1e3:.3f} mH | Lq = {lq_h * 1e3:.3f} mH\n"
+                f"  ψf = {flux_wb * 1e3:.3f} mWb | Kt = {kt:.4f} N·m/A | KV ≈ {kv:.1f} RPM/V\n"
+                f"  惯量 J = {inertia_j * 1e6:.2f} μkg·m² | 阻尼 B = {damping_b * 1e3:.3f} mN·m·s/rad"
+            )
         return 0
 
 
@@ -368,6 +471,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=0.35, help="单帧应答超时秒数 (默认 0.35)")
     p.add_argument("--sim", action="store_true", help="使用单轴虚拟 CDFOC 仿真后端")
     p.add_argument("--sim-multi", action="store_true", help="使用 3 轴共享虚拟 RS-485 总线 (0x01/0x02/0x03)")
+    p.add_argument("--sim-r5", action="store_true", help="使用 WG Dual FOC R5 双轴虚拟板 (0x01 SPI磁编 / 0x02 ABZ)")
 
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -383,9 +487,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cap.add_argument("--json", action="store_true", help="输出 JSON 格式")
     sp_cap.set_defaults(func=_cmd_cap)
 
-    sp_diag = sub.add_parser("diag", help="查询 WG-CDNP v2 端口 0x13 实时故障、DRV8323RS 与 ISR 耗时诊断")
+    sp_diag = sub.add_parser("diag", help="查询 WG-CDNP v2 端口 0x13 实时故障、硬件驱动诊断 (DRV8323RS/R5) 与 ISR 耗时")
     sp_diag.add_argument("--json", action="store_true", help="输出 JSON 格式")
     sp_diag.set_defaults(func=_cmd_diag)
+
+    sp_mid = sub.add_parser("motor-id", help="执行端口 0x11 一键全套有感电机参数辨识并打印完整铭牌 (Rs/Ld/Lq/ψf/Kt/KV/J/B)")
+    sp_mid.add_argument("--timeout-id", type=float, default=30.0, help="辨识总超时秒数 (默认 30s)")
+    sp_mid.add_argument("--poll-interval", type=float, default=0.2, help="状态轮询间隔秒数 (默认 0.2s)")
+    sp_mid.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    sp_mid.set_defaults(func=_cmd_motor_id)
 
     sp_tel = sub.add_parser("telemetry", help="读取目标节点实时遥测快照")
     sp_tel.add_argument("--json", action="store_true", help="输出 JSON 格式")
@@ -438,9 +548,10 @@ def build_parser() -> argparse.ArgumentParser:
     i_fl.add_argument("--reboot", action="store_true", help="校验通过后自动软复位进 APP")
     sp_iap.set_defaults(func=_cmd_iap)
 
-    sp_drv = sub.add_parser("drv8323", help="离线解码 TI DRV8323RS 0x00/0x01 故障状态字")
-    sp_drv.add_argument("reg0", help="Fault Status 1 (0x00) 十六进制或十进制值，如 0x0601")
-    sp_drv.add_argument("reg1", nargs="?", default="0", help="VGS Status 2 (0x01) 值，如 0x0040")
+    sp_drv = sub.add_parser("drv8323", help="离线解码 TI DRV8323RS (0x00/0x01) 或 WG Dual R5 (--r5) 状态字")
+    sp_drv.add_argument("--r5", action="store_true", help="按 WG Dual FOC R5 板级错误码与联锁状态位图解码")
+    sp_drv.add_argument("reg0", help="Fault Status 1 (0x00) 或 R5 错误码，如 0x0601 / 0")
+    sp_drv.add_argument("reg1", nargs="?", default="0", help="VGS Status 2 (0x01) 或 R5 联锁位，如 0x0040 / 0x000D")
     sp_drv.set_defaults(func=_cmd_drv8323)
 
     sp_rep = sub.add_parser("report", help="采集设备状态并生成单文件自包含 HTML 调试验收报告")

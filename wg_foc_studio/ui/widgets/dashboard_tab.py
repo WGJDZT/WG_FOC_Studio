@@ -31,10 +31,14 @@ from wg_foc_studio.protocol import (
     KPCD_STATE_SPEED,
     KPCD_STATE_TP_PROFILE,
     RAD_TO_COUNTS,
+    DeviceCapability,
     DiagSnapshot,
     TelemetrySnapshot,
+    WgR5BoardDiagnosis,
     decode_drv8323_status,
+    decode_hw_driver_status,
     decode_kpcd_status_flags,
+    decode_wg_r5_board_status,
 )
 from wg_foc_studio.ui.session_controller import StudioSession
 from wg_foc_studio.ui.widgets.motor_gauges import (
@@ -45,7 +49,7 @@ from wg_foc_studio.ui.widgets.motor_gauges import (
 
 
 class DashboardTab(QWidget):
-    """面向现场操作与研发激励验证的主控仪表盘（含实时矢量罗盘、扫频激励与 DRV8323RS 芯片灯阵）。"""
+    """面向现场操作与研发激励验证的主控仪表盘（含实时矢量罗盘、扫频激励与硬件驱动位级诊断）。"""
 
     exportReportRequested = Signal()
 
@@ -53,7 +57,7 @@ class DashboardTab(QWidget):
         super().__init__(parent)
         self.session = session
         self._last_tel: TelemetrySnapshot | None = None
-        self._last_diag_drv: tuple[int, int] = (0, 0)
+        self._last_diag_drv: tuple[int, int] = (-1, -1)
         self._had_active_fault = False
         self._sig_t0 = 0.0
         self._sig_timer = QTimer(self)
@@ -63,6 +67,7 @@ class DashboardTab(QWidget):
         self._build_ui()
         self.session.telemetryUpdated.connect(self.on_telemetry)
         self.session.diagUpdated.connect(self.on_diag)
+        self.session.capabilityUpdated.connect(self._on_capability)
         self.session.connectedChanged.connect(self._on_conn_changed)
         self.session.emergencyStopTriggered.connect(self.stop_signal_generator)
 
@@ -265,9 +270,9 @@ class DashboardTab(QWidget):
 
         body.addLayout(left_col, 11)
 
-        # === 右侧安全监控、DRV8323RS 位级芯片灯阵与故障注入 ===
-        fault_box = QGroupBox("安全状态监控与 DRV8323RS 位级故障诊断")
-        fault_lay = QVBoxLayout(fault_box)
+        # === 右侧安全监控、DRV8323RS 位级芯片灯阵 / R5 联锁诊断与故障注入 ===
+        self._fault_box = QGroupBox("安全状态监控与 DRV8323RS 位级故障诊断")
+        fault_lay = QVBoxLayout(self._fault_box)
         fault_lay.setSpacing(8)
 
         self.lbl_fault_banner = QLabel("● 系统就绪 — 无活动故障")
@@ -278,23 +283,36 @@ class DashboardTab(QWidget):
         )
         fault_lay.addWidget(self.lbl_fault_banner)
 
-        # TI DRV8323RS 12 颗核心位级芯片指示灯矩阵
+        # TI DRV8323RS 12 颗核心位级芯片指示灯矩阵（CDFOC v4.3.1 显示）
         self.drv_bit_matrix = Drv8323BitMatrix()
         fault_lay.addWidget(self.drv_bit_matrix)
 
+        # WG Dual FOC R5 (0x0500) 板级安全联锁状态栏（连接 R5 时自动替换 DRV8323 灯阵）
+        self.lbl_r5_interlock = QLabel("● R5 安全联锁：待机（等待 0x13 诊断快照）")
+        self.lbl_r5_interlock.setWordWrap(True)
+        self.lbl_r5_interlock.setStyleSheet(
+            "background-color: rgba(14, 165, 233, 0.14); color: #BAE6FD; "
+            "border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 7px; "
+            "padding: 8px 10px; font-size: 11.5px; font-weight: 700;"
+        )
+        self.lbl_r5_interlock.setVisible(False)
+        fault_lay.addWidget(self.lbl_r5_interlock)
+
         self.fault_detail = QTextEdit()
         self.fault_detail.setReadOnly(True)
-        self.fault_detail.setPlaceholderText("发生保护停机或执行 DRV8323RS 寄存器解码时，此处显示逐位中文排障指引...")
+        self.fault_detail.setPlaceholderText("发生保护停机或执行硬件状态字解码时，此处显示逐位中文排障指引...")
         fault_lay.addWidget(self.fault_detail, 1)
 
-        # DRV8323RS SPI 0x00 / 0x01 解码条 + 清除故障
+        # DRV8323RS / R5 状态字解码条 + 清除故障
         drv_row = QHBoxLayout()
         drv_row.setSpacing(6)
-        drv_row.addWidget(QLabel("0x00:"))
+        self.lbl_drv_r0 = QLabel("0x00:")
+        drv_row.addWidget(self.lbl_drv_r0)
         self.drv_r0_edit = QLineEdit("0x0601")
         self.drv_r0_edit.setMaximumWidth(74)
         drv_row.addWidget(self.drv_r0_edit)
-        drv_row.addWidget(QLabel("0x01:"))
+        self.lbl_drv_r1 = QLabel("0x01:")
+        drv_row.addWidget(self.lbl_drv_r1)
         self.drv_r1_edit = QLineEdit("0x0040")
         self.drv_r1_edit.setMaximumWidth(74)
         drv_row.addWidget(self.drv_r1_edit)
@@ -312,9 +330,9 @@ class DashboardTab(QWidget):
         self.sim_inject_box = QGroupBox("虚拟仿真实验室：一键故障注入（触发 64 帧黑匣子）")
         sim_lay = QHBoxLayout(self.sim_inject_box)
         sim_lay.setSpacing(6)
-        btn_inj_drv = QPushButton("注入 DRV8323 nFAULT")
+        btn_inj_drv = QPushButton("注入驱动保护故障")
         btn_inj_drv.setObjectName("warnBtn")
-        btn_inj_drv.clicked.connect(lambda: self._inject_sim_fault(1 << 11, "DRV8323RS 预驱故障"))
+        btn_inj_drv.clicked.connect(lambda: self._inject_sim_fault(1 << 11, "硬件栅驱/联锁保护故障"))
         btn_inj_ocp = QPushButton("注入瞬时过流 OCP")
         btn_inj_ocp.setObjectName("warnBtn")
         btn_inj_ocp.clicked.connect(lambda: self._inject_sim_fault(1 << 0, "瞬时快速过流"))
@@ -325,13 +343,36 @@ class DashboardTab(QWidget):
         sim_lay.addWidget(btn_inj_ovp)
         fault_lay.addWidget(self.sim_inject_box)
 
-        body.addWidget(fault_box, 8)
+        body.addWidget(self._fault_box, 8)
         root.addLayout(body, 1)
         self._on_mode_ui_changed()
+
+    def _is_r5_board(self) -> bool:
+        cap = self.session.capability
+        return cap is not None and cap.is_wg_dual_r5
+
+    def _on_capability(self, cap: DeviceCapability | None) -> None:
+        is_r5 = cap is not None and cap.is_wg_dual_r5
+        self._last_diag_drv = (-1, -1)
+        self.drv_bit_matrix.setVisible(not is_r5)
+        self.lbl_r5_interlock.setVisible(is_r5)
+        if is_r5:
+            self._fault_box.setTitle("安全状态监控与 WG Dual FOC R5 板级联锁诊断")
+            self.lbl_drv_r0.setText("错误码:")
+            self.lbl_drv_r1.setText("联锁位:")
+            self.drv_r0_edit.setText("0x0000")
+            self.drv_r1_edit.setText("0x000D")
+        else:
+            self._fault_box.setTitle("安全状态监控与 DRV8323RS 位级故障诊断")
+            self.lbl_drv_r0.setText("0x00:")
+            self.lbl_drv_r1.setText("0x01:")
+            self.drv_r0_edit.setText("0x0601")
+            self.drv_r1_edit.setText("0x0040")
 
     def _on_conn_changed(self, connected: bool, info: str) -> None:
         self.sim_inject_box.setVisible(self.session.is_simulated)
         if not connected:
+            self._on_capability(None)
             self.v_state.setText("未连接")
             self.s_state.setText("")
             self.rotor_compass.update_state(
@@ -445,17 +486,54 @@ class DashboardTab(QWidget):
         self.lbl_sig_status.setText(f"● 实时激励中：{cfg.waveform}  |  f = {inst_f:.2f} Hz  |  给定 = {val:+.3f}")
 
     def decode_drv8323_inputs(self) -> None:
-        """解码输入框中的 TI DRV8323RS SPI 0x00 / 0x01 故障状态字，刷新芯片灯阵与逐位中文排障指引。"""
+        """解码输入框中的硬件驱动状态字（CDFOC v4 走 DRV8323RS SPI 0x00/0x01，R5 走板级联锁解码）。"""
         try:
             r0 = int(self.drv_r0_edit.text().strip() or "0", 0)
             r1 = int(self.drv_r1_edit.text().strip() or "0", 0)
         except ValueError as exc:
-            self.session.errorOccurred.emit(f"DRV8323RS 寄存器十六进制格式无效: {exc}")
+            self.session.errorOccurred.emit(f"状态字十六进制格式无效: {exc}")
+            return
+        if self._is_r5_board():
+            r5_diag = decode_wg_r5_board_status(r0, r1)
+            self._apply_r5_interlock_banner(r5_diag)
+            self.fault_detail.setPlainText(r5_diag.format_report_zh())
+            self.session.statusMessage.emit(
+                f"已完成 WG Dual R5 板级状态字解码 (err={r5_diag.err_code}, status=0x{r5_diag.status_mask:04X})"
+            )
             return
         self.drv_bit_matrix.update_regs(r0, r1)
         diag = decode_drv8323_status(r0, r1)
         self.fault_detail.setPlainText(diag.format_report_zh())
         self.session.statusMessage.emit(f"已完成 DRV8323RS 故障寄存器解码 (0x00=0x{r0 & 0x7FF:03X}, 0x01=0x{r1 & 0x7FF:03X})")
+
+    def _apply_r5_interlock_banner(self, r5_diag: WgR5BoardDiagnosis) -> None:
+        """刷新 WG Dual FOC R5 板级安全联锁状态徽章栏。"""
+        tags = [
+            f"零偏:{'已校准' if r5_diag.calibrated else '待校准'}",
+            f"功率级:{'运行中' if r5_diag.running else '停机'}",
+            f"NTC:{'正常' if r5_diag.ntc_ok else '异常'}",
+            f"母线:{'正常' if r5_diag.bus_ok else '异常'}",
+        ]
+        if r5_diag.can_locked:
+            tags.append("CAN2:ES0003锁死")
+        if r5_diag.has_fault:
+            self.lbl_r5_interlock.setText(f"🔥 R5 联锁异常 [{r5_diag.err_symbol}] · {' | '.join(tags)}")
+            self.lbl_r5_interlock.setStyleSheet(
+                "background-color: rgba(239, 68, 68, 0.20); color: #FCA5A5; "
+                "border: 1px solid #EF4444; border-radius: 7px; padding: 8px 10px; font-size: 11.5px; font-weight: 700;"
+            )
+        elif r5_diag.is_ready_to_arm:
+            self.lbl_r5_interlock.setText(f"● R5 联锁就绪 (OK) · {' | '.join(tags)}")
+            self.lbl_r5_interlock.setStyleSheet(
+                "background-color: rgba(16, 185, 129, 0.16); color: #6EE7B7; "
+                "border: 1px solid #10B981; border-radius: 7px; padding: 8px 10px; font-size: 11.5px; font-weight: 700;"
+            )
+        else:
+            self.lbl_r5_interlock.setText(f"▲ R5 待就绪 (OK) · {' | '.join(tags)}")
+            self.lbl_r5_interlock.setStyleSheet(
+                "background-color: rgba(245, 158, 11, 0.16); color: #FDE68A; "
+                "border: 1px solid #F59E0B; border-radius: 7px; padding: 8px 10px; font-size: 11.5px; font-weight: 700;"
+            )
 
     def _send_target(self) -> None:
         self._send_target_value(self.target_spin.value(), silent=False)
@@ -593,21 +671,29 @@ class DashboardTab(QWidget):
                 self.fault_detail.clear()
 
     def on_diag(self, diag: DiagSnapshot) -> None:
-        """响应 WG-CDNP v2 端口 0x13 硬件诊断快照：自动刷新 DRV8323RS 位级芯片灯阵与 ISR 耗时。"""
+        """响应 WG-CDNP v2 端口 0x13 硬件诊断快照：自动区分 DRV8323RS 灯阵与 R5 联锁状态并刷新 ISR 耗时。"""
         derate_pct = int(round(diag.thermal_derate * 100.0))
         bb_tag = f"BB 冻结({diag.bb_valid_frames}帧)" if diag.bb_state == 2 else f"BB {diag.bb_valid_frames}帧"
         self.s_state.setText(f"ISR {diag.isr_avg_us}/{diag.isr_max_us}μs · {bb_tag} · 降额 {derate_pct}%")
 
+        hw_rev = self.session.capability.hw_rev if self.session.capability is not None else None
         drv_pair = (diag.drv8323_reg0, diag.drv8323_reg1)
         if drv_pair != self._last_diag_drv:
             self._last_diag_drv = drv_pair
-            if diag.drv8323_reg0 or diag.drv8323_reg1:
+            parsed = decode_hw_driver_status(hw_rev, diag.drv8323_reg0, diag.drv8323_reg1)
+            if isinstance(parsed, WgR5BoardDiagnosis):
+                self.drv_r0_edit.setText(f"0x{diag.drv8323_reg0:04X}")
+                self.drv_r1_edit.setText(f"0x{diag.drv8323_reg1:04X}")
+                self._apply_r5_interlock_banner(parsed)
+                self.fault_detail.setPlainText(
+                    f"[WG-CDNP 0x13 WG Dual FOC R5 实时板级联锁快照]\n{parsed.format_report_zh()}"
+                )
+            elif diag.drv8323_reg0 or diag.drv8323_reg1:
                 self.drv_r0_edit.setText(f"0x{diag.drv8323_reg0:04X}")
                 self.drv_r1_edit.setText(f"0x{diag.drv8323_reg1:04X}")
                 self.drv_bit_matrix.update_regs(diag.drv8323_reg0, diag.drv8323_reg1)
-                report = decode_drv8323_status(diag.drv8323_reg0, diag.drv8323_reg1).format_report_zh()
                 self.fault_detail.setPlainText(
-                    f"[WG-CDNP 0x13 硬件实时回传 DRV8323RS SPI 状态字]\n{report}"
+                    f"[WG-CDNP 0x13 硬件实时回传 DRV8323RS SPI 状态字]\n{parsed.format_report_zh()}"
                 )
             elif diag.latched_faults == 0:
                 self.drv_bit_matrix.update_regs(0, 0)

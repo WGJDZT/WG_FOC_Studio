@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 WG_CDNP_PROTO_VER = 0x0200
-WG_CDNP_SCHEMA_HASH = 0x893C6FFD
+WG_CDNP_SCHEMA_HASH = 0xB63FCCFD
 WG_CDNP_EXT_REG_BASE = 0x0500
 WG_CDNP_EXT_REG_END = 0x0740
 
@@ -11,7 +11,7 @@ WG_CDNP_EXT_REG_END = 0x0740
 WG_CDNP_PORT_CAPABILITY = 0x10  # 32B 结构化设备能力自发现（控制路径/数值精度/传感器/编译特性位/环路频率/Schema哈希）
 WG_CDNP_PORT_RPC = 0x11  # 统一异步校准、参数辨识与板端系统任务 RPC（启动/查进度/中止/取结果）
 WG_CDNP_PORT_BLOB = 0x12  # 分片大块二进制对象传输（64 帧二进制黑匣子、256 点齿槽表、64 点编码器 INL 表、掉电参数镜像）
-WG_CDNP_PORT_DIAG = 0x13  # 32B 实时故障、DRV8323RS SPI 0x00/0x01、温升降额与快环 ISR 耗时硬件诊断快照
+WG_CDNP_PORT_DIAG = 0x13  # 32B 实时故障、驱动板硬件诊断 (DRV8323RS SPI 或 R5 板级联锁状态)、温升降额与快环 ISR 耗时快照
 WG_CDNP_PORT_SYNC = 0x14  # 多轴目标预装与 0xFF 广播微秒级同步触发（ARM_TARGET / EXEC_SYNC / REARM_BB）
 
 WG_CDNP_PORT_NAMES: dict[int, str] = {
@@ -20,6 +20,26 @@ WG_CDNP_PORT_NAMES: dict[int, str] = {
     0x12: "BLOB(0x12)",
     0x13: "DIAG(0x13)",
     0x14: "SYNC(0x14)",
+}
+
+# ==================== 硬件板型版本号 ====================
+WG_HW_REV_CDFOC_V4 = 0x0431  # CDFOC v4.3.1 (STM32G431 + DRV8323RS 单轴)
+WG_HW_REV_WG_DUAL_R5 = 0x0500  # WG Dual FOC R5 (AT32F435RGT7 双轴隔离驱动)
+WG_HW_REV_NAMES: dict[int, str] = {
+    0x0431: "CDFOC v4.3.1 (STM32G431 + DRV8323RS 单轴)",
+    0x0500: "WG Dual FOC R5 (AT32F435RGT7 双轴隔离驱动)",
+}
+
+# ==================== 有感电角度传感器标准类型 ID ====================
+WG_SENSOR_TYPE_SPI_ENCODER = 0  # SPI 绝对磁编码器 (AS5047P/MT6816/MT6825/MA730/TLE5014)
+WG_SENSOR_TYPE_LINEAR_HALL = 1  # 三路/两路线性霍尔磁角度传感
+WG_SENSOR_TYPE_ABZ_ENCODER = 2  # ABZ 正交增量编码器
+WG_SENSOR_TYPE_DIGITAL_HALL = 3  # 120° 开关霍尔 + 自适应 PLL
+WG_SENSOR_TYPE_DESCS: dict[int, str] = {
+    0: "SPI 绝对磁编码器 (AS5047P/MT6816/MT6825/MA730/TLE5014)",
+    1: "三路/两路线性霍尔磁角度传感",
+    2: "ABZ 正交增量编码器",
+    3: "120° 开关霍尔 + 自适应 PLL",
 }
 
 # ==================== 端口 0x10 能力自发现特征位图 ====================
@@ -90,6 +110,7 @@ WG_RPC_TASK_CALIB_COG = 5
 WG_RPC_TASK_CALIB_INERTIA = 6
 WG_RPC_TASK_RECALC_LQR = 7
 WG_RPC_TASK_REARM_BB = 8
+WG_RPC_TASK_FULL_MOTOR_ID = 9
 WG_RPC_TASK_NAMES: dict[int, str] = {
     0: "空闲无任务",
     1: "ADC 三相零电流静态零偏校准",
@@ -100,6 +121,7 @@ WG_RPC_TASK_NAMES: dict[int, str] = {
     6: "正弦力矩激励转动惯量 J / 粘滞阻尼 B 辨识",
     7: "基于当前 J/B/Kt 触发慢环离线双精度 DARE 增益重算",
     8: "解除故障黑匣子冻结并重装待命循环录波",
+    9: "一键全套有感电机参数辨识流水线（零偏/Rs-Ls/极对数与对齐/磁链Kt/惯量J-B/写Flash）",
 }
 
 # ==================== 端口 0x12 分片 BLOB ====================
@@ -164,7 +186,7 @@ WG_SCOPE_SIGNALS: tuple[tuple[int, str, str], ...] = (
 WG_CDNP_EXT_REG_SPECS: tuple[tuple[int, str, str, str, int | float, bool, str, str], ...] = (
     (0x0500, "wg_pole_pairs", "u8", "WG 电机模型", 7, False, "pp", "电机极对数 Np"),
     (0x0501, "wg_use_voltage_model", "u8", "WG 电机模型", 0, False, "bool", "运行期切换无电流环稳态电压模型前馈 (0=电流环, 1=电压模型)"),
-    (0x0502, "wg_elec_sensor_type", "u8", "WG 电机模型", 0, True, "enum", "当前电角度源 (0=磁编, 1=线性霍尔)"),
+    (0x0502, "wg_elec_sensor_type", "u8", "WG 电机模型", 0, True, "enum", "当前电角度源 (0=SPI磁编, 1=线性霍尔, 2=ABZ正交, 3=120°开关霍尔)"),
     (0x0503, "wg_svpwm_mode", "u8", "WG 电机模型", 0, False, "enum", "SVPWM 调制方式 (0=7段式低谐波, 1=5段式低开关损耗)"),
     (0x0504, "wg_rs_nominal", "f32", "WG 电机模型", 0.24, False, "Ohm", "参考温度下标称定子相电阻 Rs0 (Ω)"),
     (0x0508, "wg_rs_temp_ref", "f32", "WG 电机模型", 25.0, False, "C", "标称电阻 Rs0 对应参考温度 (°C)"),
