@@ -370,16 +370,27 @@ class KpcdClient:
         if err != 0:
             raise KpcdProtocolError(f"寄存器写入失败 (offset={offset:#06x}, err={err})")
 
-    def read_register(self, reg: RegisterDef | str, *, read_default: bool = False) -> int | float:
+    def read_register(
+        self,
+        reg: RegisterDef | str,
+        *,
+        read_default: bool = False,
+        mac: int | None = None,
+    ) -> int | float:
         rdef = REG_BY_NAME[reg] if isinstance(reg, str) else reg
-        raw = self.read_reg_bytes(rdef.offset, rdef.size, read_default=read_default)
+        raw = self.read_reg_bytes(rdef.offset, rdef.size, read_default=read_default, mac=mac)
         return rdef.decode(raw)
 
     def write_register(
-        self, reg: RegisterDef | str, value: int | float, *, no_reply: bool = False
+        self,
+        reg: RegisterDef | str,
+        value: int | float,
+        *,
+        no_reply: bool = False,
+        mac: int | None = None,
     ) -> None:
         rdef = REG_BY_NAME[reg] if isinstance(reg, str) else reg
-        self.write_reg_bytes(rdef.offset, rdef.encode(value), no_reply=no_reply)
+        self.write_reg_bytes(rdef.offset, rdef.encode(value), no_reply=no_reply, mac=mac)
 
     def refresh_cur_scale(self) -> float:
         """从固件读取 cur_scale (0x00A4) 并缓存，供全界面安培换算使用。"""

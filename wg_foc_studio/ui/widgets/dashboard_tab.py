@@ -59,6 +59,7 @@ class DashboardTab(QWidget):
         self._last_tel: TelemetrySnapshot | None = None
         self._last_diag_drv: tuple[int, int] = (-1, -1)
         self._had_active_fault = False
+        self._sync_seq = 0
         self._sig_t0 = 0.0
         self._sig_timer = QTimer(self)
         self._sig_timer.setInterval(25)  # 40 Hz 平滑闭环激励下发
@@ -268,6 +269,66 @@ class DashboardTab(QWidget):
         sg_lay.addWidget(self.lbl_sig_status)
         left_col.addWidget(sig_box, 0)
 
+        # 双轴 0x14 SYNC 同步齐发控制台（连接 WG Dual FOC R5 或多轴总线时自动呈现）
+        self.dual_sync_box = QGroupBox("双轴同步齐发 (0x14 SYNC · 单边沿 PC9 ARM 齐发轴 A=0x01 & 轴 B=0x02)")
+        ds_lay = QVBoxLayout(self.dual_sync_box)
+        ds_lay.setSpacing(6)
+        ds_row = QHBoxLayout()
+        ds_row.setSpacing(6)
+
+        ds_row.addWidget(QLabel("模式:"))
+        self.sync_mode_combo = QComboBox()
+        for code, lbl in (
+            (KPCD_STATE_SPEED, "速度 (rad/s)"),
+            (KPCD_STATE_CURRENT, "电流 Iq (A)"),
+            (KPCD_STATE_POSITION, "位置 (rad)"),
+            (KPCD_STATE_TP_PROFILE, "规划位置 (rad)"),
+        ):
+            self.sync_mode_combo.addItem(lbl, code)
+        self.sync_mode_combo.setMaximumWidth(122)
+        ds_row.addWidget(self.sync_mode_combo)
+
+        ds_row.addWidget(QLabel("轴 A:"))
+        self.sync_target_a_spin = QDoubleSpinBox()
+        self.sync_target_a_spin.setRange(-200.0, 200.0)
+        self.sync_target_a_spin.setDecimals(2)
+        self.sync_target_a_spin.setValue(15.0)
+        self.sync_target_a_spin.setMaximumWidth(78)
+        ds_row.addWidget(self.sync_target_a_spin)
+
+        ds_row.addWidget(QLabel("轴 B:"))
+        self.sync_target_b_spin = QDoubleSpinBox()
+        self.sync_target_b_spin.setRange(-200.0, 200.0)
+        self.sync_target_b_spin.setDecimals(2)
+        self.sync_target_b_spin.setValue(-15.0)
+        self.sync_target_b_spin.setMaximumWidth(78)
+        ds_row.addWidget(self.sync_target_b_spin)
+
+        self.btn_dual_sync_exec = QPushButton("⚡ 预装并 0xFF 齐发")
+        self.btn_dual_sync_exec.setObjectName("successBtn")
+        self.btn_dual_sync_exec.setToolTip(
+            "向 0x01 / 0x02 分别发送 0x14 ARM_TARGET 预装目标，随后以 0xFF 广播 EXEC_SYNC 单边沿同步武装两轴"
+        )
+        self.btn_dual_sync_exec.clicked.connect(lambda _=False: self.execute_dual_sync())
+        ds_row.addWidget(self.btn_dual_sync_exec, 1)
+
+        self.btn_dual_sync_stop = QPushButton("⏹ 双轴急停")
+        self.btn_dual_sync_stop.setObjectName("warnBtn")
+        self.btn_dual_sync_stop.clicked.connect(self.stop_dual_sync)
+        ds_row.addWidget(self.btn_dual_sync_stop)
+        ds_lay.addLayout(ds_row)
+
+        self.lbl_dual_sync_status = QLabel(
+            "● 双轴 SYNC 就绪 — R5 要求双轴均已完成 1024 帧零偏后，方可用单次 PC9 ARM 边沿同时武装。"
+        )
+        self.lbl_dual_sync_status.setStyleSheet(
+            "background-color: #080E1B; border: 1px solid #1C2B45; border-radius: 6px; "
+            "padding: 4px 10px; color: #7DD3FC; font-size: 11px;"
+        )
+        ds_lay.addWidget(self.lbl_dual_sync_status)
+        self.dual_sync_box.setVisible(False)
+        left_col.addWidget(self.dual_sync_box, 0)
+
         body.addLayout(left_col, 11)
 
         # === 右侧安全监控、DRV8323RS 位级芯片灯阵 / R5 联锁诊断与故障注入 ===
@@ -353,9 +414,13 @@ class DashboardTab(QWidget):
 
     def _on_capability(self, cap: DeviceCapability | None) -> None:
         is_r5 = cap is not None and cap.is_wg_dual_r5
+        show_dual_sync = (cap is not None and (cap.is_wg_dual_r5 or cap.axis_count >= 2)) or (
+            len(self.session.discovered_devices) >= 2
+        )
         self._last_diag_drv = (-1, -1)
         self.drv_bit_matrix.setVisible(not is_r5)
         self.lbl_r5_interlock.setVisible(is_r5)
+        self.dual_sync_box.setVisible(show_dual_sync)
         if is_r5:
             self._fault_box.setTitle("安全状态监控与 WG Dual FOC R5 板级联锁诊断")
             self.lbl_drv_r0.setText("错误码:")
@@ -373,6 +438,7 @@ class DashboardTab(QWidget):
         self.sim_inject_box.setVisible(self.session.is_simulated)
         if not connected:
             self._on_capability(None)
+            self.dual_sync_box.setVisible(False)
             self.v_state.setText("未连接")
             self.s_state.setText("")
             self.rotor_compass.update_state(
@@ -385,6 +451,8 @@ class DashboardTab(QWidget):
                 connected=False,
             )
         else:
+            if len(self.session.discovered_devices) >= 2:
+                self.dual_sync_box.setVisible(True)
             self.s_state.setText(info[:34])
 
     def _on_mode_ui_changed(self) -> None:
@@ -436,6 +504,60 @@ class DashboardTab(QWidget):
         self.stop_signal_generator()
         self.mode_combo.setCurrentIndex(0)
         self._apply_mode()
+
+    def execute_dual_sync(
+        self,
+        *,
+        mode_code: int | None = None,
+        target_a: float | None = None,
+        target_b: float | None = None,
+        mac_a: int = 0x01,
+        mac_b: int = 0x02,
+    ) -> bool:
+        """经端口 0x14 向轴 A/B 预装目标并以 0xFF 广播单边沿 PC9 ARM 同步齐发双轴。"""
+        if not self.session.is_connected or self.session.client is None:
+            self.session.errorOccurred.emit("请先连接 WG Dual FOC R5 或多轴总线。")
+            return False
+        client = self.session.client
+        code = int(self.sync_mode_combo.currentData() or KPCD_STATE_SPEED) if mode_code is None else int(mode_code)
+        ta = float(self.sync_target_a_spin.value()) if target_a is None else float(target_a)
+        tb = float(self.sync_target_b_spin.value()) if target_b is None else float(target_b)
+        self._sync_seq = (self._sync_seq + 1) & 0xFFFF
+        try:
+            with self.session.suspend_polling():
+                ok_a = client.sync_arm_target(code, ta, mac=mac_a)
+                ok_b = client.sync_arm_target(code, tb, mac=mac_b)
+                if not (ok_a and ok_b):
+                    raise RuntimeError("节点拒绝 SYNC 预装")
+                client.sync_exec(seq=self._sync_seq, broadcast=True)
+            msg = (
+                f"✅ [0x14 SYNC #{self._sync_seq}] 已向 0x{mac_a:02X}({ta:+.2f}) & "
+                f"0x{mac_b:02X}({tb:+.2f}) 广播单边沿同步齐发 (mode={code})"
+            )
+            self.lbl_dual_sync_status.setText(msg)
+            self.session.statusMessage.emit(msg)
+            return True
+        except Exception as exc:
+            err_msg = f"❌ 双轴 SYNC 齐发失败: {exc}"
+            self.lbl_dual_sync_status.setText(err_msg)
+            self.session.errorOccurred.emit(err_msg)
+            return False
+
+    def stop_dual_sync(self, *, mac_a: int = 0x01, mac_b: int = 0x02) -> None:
+        """撤销 0x14 SYNC 预装并立即将双轴切回 IDLE 停机态。"""
+        self.stop_signal_generator()
+        if not self.session.is_connected or self.session.client is None:
+            return
+        client = self.session.client
+        try:
+            with self.session.suspend_polling():
+                client.sync_disarm(broadcast=True)
+                client.write_register("state", 0, mac=mac_a)
+                client.write_register("state", 0, mac=mac_b)
+            self.lbl_dual_sync_status.setText("⏹ 已广播撤销 SYNC 预装并将 0x01 / 0x02 双轴安全切回 IDLE。")
+            self.session.statusMessage.emit("双轴已安全急停回 IDLE")
+        except Exception as exc:
+            self.session.errorOccurred.emit(f"双轴急停异常: {exc}")
 
     def _toggle_signal_generator(self, enabled: bool) -> None:
         if enabled:

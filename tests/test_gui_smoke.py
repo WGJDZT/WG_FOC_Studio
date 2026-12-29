@@ -220,14 +220,30 @@ def test_mainwindow_all_nine_tabs_offscreen_smoke(tmp_path: Path) -> None:
         assert win.session.capability.elec_sensor_type == 0  # Axis A: SPI Encoder
         assert win.dashboard_tab.lbl_r5_interlock.isVisible()
         assert not win.dashboard_tab.drv_bit_matrix.isVisible()
+        assert win.dashboard_tab.dual_sync_box.isVisible()
+        # 触发双轴 0x14 SYNC 预装 + 0xFF 广播齐发，验证两轴同时置位 RUNNING 并可一键双轴急停
+        assert win.dashboard_tab.execute_dual_sync(mode_code=3, target_a=16.0, target_b=-16.0)
+        assert win.session.client is not None
+        assert win.session.client.query_diag(mac=0x01).drv8323_reg1 == 0x000F
+        assert win.session.client.query_diag(mac=0x02).drv8323_reg1 == 0x000F
+        win.dashboard_tab.stop_dual_sync()
+        assert win.session.client.query_diag(mac=0x01).drv8323_reg1 == 0x000D
+        assert win.session.client.query_diag(mac=0x02).drv8323_reg1 == 0x000D
         # 触发一次 R5 状态字解码，确认健康态 (0x0000, 0x000D) 显示 R5 联锁正常且无 DRV8323 误报
         win.dashboard_tab.decode_drv8323_inputs()
         assert "WG Dual FOC R5" in win.dashboard_tab.fault_detail.toPlainText()
         assert "DRV8323RS" not in win.dashboard_tab.fault_detail.toPlainText()
-        # 一键有感全套参数辨识 (0x11 FULL_MOTOR_ID=9) + 电机铭牌回读
+        # 一键有感全套参数辨识 (0x11 FULL_MOTOR_ID=9) + 电机铭牌回读 + 6 通道斜率拟合 + L0→L4 清单
         assert win.calib_tab.run_full_motor_id()
         assert win.calib_tab.r5_id_progress.value() == 100
         assert "0.5000 Ω" in win.calib_tab.lbl_motor_datasheet.text()
+        assert win.calib_tab.right_subtabs.currentIndex() == 1
+        win.calib_tab._run_r5_slope_demo()
+        assert "bsp_wg_r5_slopes_t" in win.calib_tab.r5_slope_out.toPlainText()
+        assert win.calib_tab.btn_slope_copy_c.isEnabled()
+        for cb in win.calib_tab.r5_checklist_boxes:
+            cb.setChecked(True)
+        assert "5 / 5" in win.calib_tab.lbl_r5_check_progress.text()
         # 切换至轴 B (MAC 0x02) 验证自动刷新为 ABZ 正交编码器 (sensor_type=2)
         win._select_bus_node(0x02)
         _pump_events(app, 0.08)

@@ -379,3 +379,48 @@ def test_wg_dual_r5_protocol_diag_motor_id_and_cli(capsys: pytest.CaptureFixture
     assert cli_main(["drv8323", "--r5", "0", "0x000D"]) == 0
     assert "板级联锁正常" in capsys.readouterr().out
 
+
+def test_wg_dual_r5_slope_fitter_and_checklist() -> None:
+    """验证 R5 6 通道 DC 电流斜率 + 母线分压 OLS 拟合精度、门禁拒绝与 L0→L4 清单完整性。"""
+    from wg_foc_studio.analysis import (
+        R5_BRINGUP_STAGES,
+        R5_SLOPE_CHANNELS,
+        fit_r5_slopes_csv,
+        make_r5_slope_csv_template,
+        make_r5_synthetic_slope_csv,
+    )
+
+    assert len(R5_BRINGUP_STAGES) == 5
+    assert [s.code for s in R5_BRINGUP_STAGES] == ["L0", "L1", "L2", "L3", "L4"]
+
+    tpl = make_r5_slope_csv_template()
+    assert tpl.startswith("board_id,channel,point,reference_A_or_V")
+
+    syn_csv = make_r5_synthetic_slope_csv("R5-UNIT-07")
+    rep = fit_r5_slopes_csv(syn_csv)
+    assert rep.board_id == "R5-UNIT-07"
+    assert abs(rep.bus_ratio - 15.68) < 1e-3
+    assert abs(rep.vref_mean_v - 3.3) < 1e-4
+    assert set(rep.channels.keys()) == set(R5_SLOPE_CHANNELS)
+    for ch in R5_SLOPE_CHANNELS[:-1]:
+        c = rep.channels[ch]
+        assert 45.0 <= c.slope_mv_per_unit <= 55.0
+        assert c.r2 > 0.99999
+        assert c.residual_max_mv < 0.05
+        assert c.amp_per_count > 0.014
+
+    c_code = rep.to_c_snippet()
+    assert "bsp_wg_r5_slopes_t" in c_code
+    assert "wg_dual_r5_app_apply_slopes" in c_code
+    assert "15.6800f" in c_code
+
+    # 负例 1：VREF 漂移超过 5 mV 必须拒绝
+    bad_vref = syn_csv.replace(",3.3000,", ",3.3100,", 1)
+    with pytest.raises(ValueError, match="VREF"):
+        fit_r5_slopes_csv(bad_vref)
+
+    # 负例 2：错误表头必须拒绝
+    with pytest.raises(ValueError, match="表头"):
+        fit_r5_slopes_csv("wrong,header\n1,2\n")
+
+

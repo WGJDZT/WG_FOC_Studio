@@ -9,6 +9,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -18,11 +19,20 @@ from PySide6.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from wg_foc_studio.analysis import (
+    R5_BRINGUP_STAGES,
+    R5SlopeFitReport,
+    fit_r5_slopes_csv,
+    make_r5_slope_csv_template,
+    make_r5_synthetic_slope_csv,
+)
 from wg_foc_studio.protocol import (
     WG_RPC_STATE_DONE,
     WG_RPC_STATE_ERROR,
@@ -59,13 +69,15 @@ def format_anticog_c_array(lut: list[int] | np.ndarray, symbol: str = "g_wg_anti
 
 
 class CalibTab(QWidget):
-    """引导现场工程师完成六步自校准、R5 板端一键有感全套参数辨识、齿槽可视化/C数组导出与线性霍尔标定。"""
+    """引导现场工程师完成六步自校准、R5 板端一键有感全套参数辨识、6 通道斜率拟合、L0→L4 回板清单与齿槽/线性霍尔标定。"""
 
     def __init__(self, session: StudioSession, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.session = session
         self._step_badges: list[QLabel] = []
         self._current_lut: list[int] = []
+        self._last_r5_slope_report: R5SlopeFitReport | None = None
+        self.r5_checklist_boxes: list[QCheckBox] = []
         self._full_id_timer = QTimer(self)
         self._full_id_timer.setInterval(200)
         self._full_id_timer.timeout.connect(self._poll_full_motor_id)
@@ -332,7 +344,97 @@ class CalibTab(QWidget):
             "padding: 5px 10px; color: #93C5FD; font-size: 11.5px; font-weight: 600;"
         )
         lh.addWidget(self.lbl_hall_range)
-        right.addWidget(g_hall, 2)
+
+        # ---- 右下三页签：线性霍尔标定 | R5 6 通道斜率拟合 | L0→L4 回板安全清单 ----
+        self.right_subtabs = QTabWidget()
+        self.right_subtabs.addTab(g_hall, "线性霍尔标定")
+
+        # 页签 2：WG Dual FOC R5 6 通道 DC 电流斜率 + 母线分压比 OLS 拟合器
+        slope_tab = QWidget()
+        sl_lay = QVBoxLayout(slope_tab)
+        sl_lay.setContentsMargins(6, 6, 6, 6)
+        sl_lay.setSpacing(6)
+        sl_bar = QHBoxLayout()
+        sl_bar.setSpacing(6)
+
+        btn_slope_load = QPushButton("导入标定 CSV")
+        btn_slope_load.setObjectName("primaryBtn")
+        btn_slope_load.clicked.connect(self._load_r5_slope_csv)
+        sl_bar.addWidget(btn_slope_load)
+
+        btn_slope_demo = QPushButton("载入示例拟合")
+        btn_slope_demo.clicked.connect(self._run_r5_slope_demo)
+        sl_bar.addWidget(btn_slope_demo)
+
+        btn_slope_tpl = QPushButton("导出 CSV 模板")
+        btn_slope_tpl.clicked.connect(self._export_r5_slope_template)
+        sl_bar.addWidget(btn_slope_tpl)
+
+        self.btn_slope_copy_c = QPushButton("复制 C 斜率代码")
+        self.btn_slope_copy_c.setObjectName("successBtn")
+        self.btn_slope_copy_c.setEnabled(False)
+        self.btn_slope_copy_c.clicked.connect(self._copy_r5_slope_c_code)
+        sl_bar.addWidget(self.btn_slope_copy_c)
+        sl_bar.addStretch(1)
+        sl_lay.addLayout(sl_bar)
+
+        self.r5_slope_out = QTextEdit()
+        self.r5_slope_out.setReadOnly(True)
+        self.r5_slope_out.setPlaceholderText(
+            "导入与 hardware/WG-Dual-R5/05_WG_FOC/fit_slopes.py 同格式的 7 通道 CSV 后，\n"
+            "自动执行 OLS 拟合、±5% 灵敏度/残差/对称性门禁校验，并生成 bsp_wg_r5_slopes_t C 代码。"
+        )
+        sl_lay.addWidget(self.r5_slope_out, 1)
+        self.right_subtabs.addTab(slope_tab, "R5 6通道斜率拟合")
+
+        # 页签 3：WG Dual FOC R5 回板 L0→L4 渐进安全调试清单
+        chk_tab = QWidget()
+        ck_outer = QVBoxLayout(chk_tab)
+        ck_outer.setContentsMargins(6, 6, 6, 6)
+        ck_outer.setSpacing(6)
+
+        ck_top = QHBoxLayout()
+        self.lbl_r5_check_progress = QLabel(f"回板安全进度：0 / {len(R5_BRINGUP_STAGES)} 阶段已确认")
+        self.lbl_r5_check_progress.setStyleSheet("color: #38BDF8; font-weight: 700; font-size: 11.5px;")
+        ck_top.addWidget(self.lbl_r5_check_progress)
+        ck_top.addStretch(1)
+        btn_chk_reset = QPushButton("重置清单")
+        btn_chk_reset.clicked.connect(self._reset_r5_checklist)
+        ck_top.addWidget(btn_chk_reset)
+        ck_outer.addLayout(ck_top)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_inner = QWidget()
+        si_lay = QVBoxLayout(scroll_inner)
+        si_lay.setContentsMargins(2, 2, 2, 2)
+        si_lay.setSpacing(6)
+        self.r5_checklist_boxes.clear()
+        for stage in R5_BRINGUP_STAGES:
+            card = QFrame()
+            card.setStyleSheet(
+                "QFrame { background-color: #09101E; border: 1px solid #1C2B45; border-radius: 7px; }"
+            )
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(8, 5, 8, 5)
+            cl.setSpacing(2)
+            cb = QCheckBox(f"{stage.title}  —  门禁：{stage.gate}")
+            cb.setStyleSheet("color: #F1F5F9; font-weight: 700; font-size: 11px;")
+            cb.toggled.connect(self._update_r5_checklist_progress)
+            self.r5_checklist_boxes.append(cb)
+            cl.addWidget(cb)
+            act = QLabel(stage.actions)
+            act.setWordWrap(True)
+            act.setStyleSheet("color: #8BA4C4; font-size: 10.5px; border: none; background: transparent;")
+            cl.addWidget(act)
+            si_lay.addWidget(card)
+        si_lay.addStretch(1)
+        scroll.setWidget(scroll_inner)
+        ck_outer.addWidget(scroll, 1)
+        self.right_subtabs.addTab(chk_tab, "L0→L4 回板清单")
+
+        right.addWidget(self.right_subtabs, 2)
 
         root.addLayout(right, 5)
         self._draw_preview_anticog()
@@ -612,6 +714,81 @@ class CalibTab(QWidget):
             self.r5_id_progress.setFormat(
                 f"就绪 ({cap.elec_sensor_name}) — 点击【一键有感全套参数辨识】"
             )
+            self.right_subtabs.setCurrentIndex(1)
+
+    def fit_r5_slopes_from_csv(self, csv_text: str) -> R5SlopeFitReport | None:
+        """解析 R5 7 通道标定 CSV、执行 OLS 拟合与门禁校验并展示 C 代码片段。"""
+        try:
+            report = fit_r5_slopes_csv(csv_text)
+        except Exception as exc:
+            self._last_r5_slope_report = None
+            self.btn_slope_copy_c.setEnabled(False)
+            msg = f"❌ R5 6 通道斜率拟合未通过门禁：{exc}"
+            self.r5_slope_out.setPlainText(msg)
+            self._log(msg)
+            return None
+
+        self._last_r5_slope_report = report
+        self.btn_slope_copy_c.setEnabled(True)
+        full_txt = f"{report.format_summary_zh()}\n\n{report.to_c_snippet()}"
+        self.r5_slope_out.setPlainText(full_txt)
+        self._log(
+            f"✅ [R5 斜率拟合] {report.board_id} 7 通道通过门禁："
+            f"Vbus分压比={report.bus_ratio:.4f}, Vref={report.vref_mean_v:.4f} V"
+        )
+        self.session.statusMessage.emit(f"R5 6 通道斜率拟合完成 ({report.board_id})")
+        return report
+
+    def _load_r5_slope_csv(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 WG Dual FOC R5 7 通道 DC 标定 CSV", "", "CSV 数据 (*.csv);;所有文件 (*)"
+        )
+        if not path:
+            return
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            self.r5_slope_out.setPlainText(f"❌ 读取文件失败: {exc}")
+            return
+        self.fit_r5_slopes_from_csv(text)
+
+    def _run_r5_slope_demo(self) -> None:
+        self.fit_r5_slopes_from_csv(make_r5_synthetic_slope_csv())
+
+    def _export_r5_slope_template(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出 R5 7 通道标定空白 CSV 模板", "wg_dual_r5_slopes_template.csv", "CSV 数据 (*.csv)"
+        )
+        if not path:
+            return
+        Path(path).write_text(make_r5_slope_csv_template(), encoding="utf-8-sig")
+        self._log(f"✅ 已导出 R5 标定模板至 {path}")
+        self.session.statusMessage.emit(f"R5 标定 CSV 模板已保存: {path}")
+
+    def _copy_r5_slope_c_code(self) -> None:
+        if self._last_r5_slope_report is None:
+            return
+        snippet = self._last_r5_slope_report.to_c_snippet()
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(snippet)
+        self._log("📋 已将 bsp_wg_r5_slopes_t C 结构体代码复制至剪贴板。")
+        self.session.statusMessage.emit("已复制 R5 实板标定 C 代码至剪贴板")
+
+    def _update_r5_checklist_progress(self) -> None:
+        done = sum(1 for cb in self.r5_checklist_boxes if cb.isChecked())
+        total = len(self.r5_checklist_boxes)
+        if done == total and total > 0:
+            self.lbl_r5_check_progress.setText(f"✅ 回板安全进度：{done} / {total} 阶段全部验收通过！")
+            self.lbl_r5_check_progress.setStyleSheet("color: #34D399; font-weight: 700; font-size: 11.5px;")
+        else:
+            self.lbl_r5_check_progress.setText(f"回板安全进度：{done} / {total} 阶段已确认")
+            self.lbl_r5_check_progress.setStyleSheet("color: #38BDF8; font-weight: 700; font-size: 11.5px;")
+
+    def _reset_r5_checklist(self) -> None:
+        for cb in self.r5_checklist_boxes:
+            cb.setChecked(False)
+        self._update_r5_checklist_progress()
 
     def _on_conn_changed(self, connected: bool, _info: str) -> None:
         if not connected and self._full_id_timer.isActive():

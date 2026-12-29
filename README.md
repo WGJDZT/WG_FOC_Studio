@@ -80,10 +80,10 @@ flowchart LR
 
 | # | 模块页签 | 核心能力 |
 | :-: | :--- | :--- |
-| 1 | **总控仪表盘** | 6 路带 Sparkline 实时 KPI 卡片；FOC 实时转子矢量罗盘；支持全部 7 种 KPCD 运行模式；内置实时闭环信号与线性扫频激励发生器；**通过 `0x13 DIAG` 自动回传硬件 DRV8323RS SPI `0x00`/`0x01` 点亮 12 位芯片灯阵并显示快环 ISR 均/峰值耗时**；一键导出单文件 HTML 调试验收报告 |
+| 1 | **总控仪表盘** | 6 路带 Sparkline 实时 KPI 卡片；FOC 实时转子矢量罗盘；支持全部 7 种 KPCD 运行模式；内置实时闭环信号与线性扫频激励发生器；**连接 R5 / 多轴总线时自动呈现【双轴 `0x14 SYNC` 同步齐发控制台】一键完成双轴预装、`0xFF` 单边沿 PC9 ARM 齐发与双轴急停**；通过 `0x13 DIAG` 按板型自适应显示 DRV8323RS 12 位芯片灯阵或 R5 板级联锁状态栏及 ISR 均/峰值耗时；一键导出单文件 HTML 调试验收报告 |
 | 2 | **高速示波器 & FFT** | 基于 `pyqtgraph` 的 8 通道高帧率示波器；PB10 VOFA+ / KPCD 双数据源（支持固件 `wg_scope_ch_sel` 16 路信号动态切换）；单次边沿触发；双游标 $\Delta t / \Delta y$ 测量；三合一分析台：**FFT 共振峰一键填入陷波器 + 阶跃自测**、**dq 电流矢量圆 & 线性霍尔相平面**、**一键闭环 Chirp 扫频实测 Bode** |
 | 3 | **多路径调参台** | **连接或切轴时按 `0x10 CAPABILITY` 自动切换 `CASCADE_PID` / `HYBRID_LQR` / `ADRC` 控制路径视图与特性使能**；极零点 / SDA DARE / ADRC 计算器 + 理论闭环阶跃预览；二阶陷波器 Bode 预览支持**一键下发至固件陷波器 0 (`0x0580`)**；新增 **WG-CDNP 高级补偿与模型页**（电压模型切换、SVPWM 5/7 段、S 型 Jerk、2 级陷波、HPR 谐波抑制、死区/摩擦补偿直写）；支持 JSON 快照与 C 头文件导出 |
-| 4 | **六步自校准 & 补偿** | 6 步上电建机引导向导（支持 `0x11 RPC` 异步触发并回读 SI 辨识结果，老版固件自动平滑回退）；**支持 `0x12 BLOB` 从驱动板真实拉取 / CRC-16 原子写回 256 点齿槽补偿表**，导出 C 数组与 CSV；3 通道线性霍尔三色进度条与量程标定 |
+| 4 | **六步自校准 & 补偿** | 支持 **WG Dual R5 板端一键有感全套参数辨识 (`0x11 FULL_MOTOR_ID=9`) 与铭牌自动回读** + 标准 6 步上电向导；**`0x12 BLOB` 拉取/原子写回 256 点齿槽补偿表**与 C/CSV 导出；右下三合一工作台：**线性霍尔标定**、**R5 6 通道 DC 电流/母线斜率 OLS 拟合器（自动生成 `bsp_wg_r5_slopes_t` C 代码）** 与 **L0→L4 回板安全验收清单** |
 | 5 | **故障黑匣子 (64 帧)** | 支持 **PB10 DBG_TX 文本自动捕获** 与 **单根 RS-485 总线 `0x12 BLOB` 随时分片拉取（免接 PB10 串口）** 双通道，附 **`0x11 RPC (REARM_BB)` 一键重装待命**；多轮事故快照历史下拉归档；三联同步时间轴 + 故障红区阴影 + 点击行青游标定位 |
 | 6 | **全量寄存器表** | 覆盖全部 **135 项寄存器**（传统 `0x0000..0x04B4` + WG-CDNP v2 扩展 SI 寄存器 `0x0500..0x073F`），老版固件自动跳过未实现扩展区；分组过滤、关键词搜索、出厂默认值 Diff 高亮、双击内联修改、JSON 批量导入导出、原子切换 MAC/波特率与软复位 |
 | 7 | **CAN MIT 关节** | 严格对齐 `WG_FOC/comm/can_mit.c` 8 字节大端位序（`pos[16]\|vel[12]\|kp[12]\|kd[12]\|torque_ff[12]`）；实时十六进制帧与反馈解码；一键使能（`0xFC`）/失能（`0xFD`）/设零（`0xFE`）；正弦阻抗轨迹发生器；支持 `python-can` 与离线虚拟关节 |
@@ -93,6 +93,7 @@ flowchart LR
 ### 工程级可靠性细节
 
 - **单一 Schema 零漂移约束**：[`WG_FOC/comm/wg_cdnp_schema.json`](https://github.com/WGJDZT/WG_FOC/blob/main/comm/wg_cdnp_schema.json) 由代码生成器同步产出固件 [`wg_cdnp_defs.h`](https://github.com/WGJDZT/WG_FOC/blob/main/comm/wg_cdnp_defs.h) 与上位机 [`wg_cdnp_defs.py`](wg_foc_studio/protocol/wg_cdnp_defs.py)，并嵌入 32 位 SHA-256 哈希 `0xB63FCCFD` 在握手时实时校验。
+- **跨语言真 C 固件 PTY HIL 验证**：[`tests/test_r5_c_firmware_hil.py`](tests/test_r5_c_firmware_hil.py) 直接编译启动 `WG_FOC/tools/wg_dual_r5_hil_bridge.c` 真实 C 二进制，经 Linux 伪终端与真实 `SerialByteTransport` / `wg-foc-cli` 端到端验收扫描、能力自发现、全套 20 kHz 有感参数辨识（含自动发现 7 极对）、`0x08 IAP` 分区写保护及 `0x14 SYNC` 单边沿双轴齐发。
 - **全链路非阻塞双线程**：主口 KPCD/WG-CDNP 遥测与 2 Hz 硬件诊断轮询、副口 `DBG_TX` 解复用均在后台独立线程运行，实机 RS-485 拔线永不卡死界面；状态栏实时显示 **`RTT (ms) · 轮询 Hz · VOFA+ Hz · 误码计数`**。
 - **多板型自适应与多轴同步齐发**：内置 **虚拟单轴 CDFOC**、**虚拟 WG Dual R5 双轴板（`0x01 SPI 磁编` / `0x02 ABZ 正交`，`hw_rev=0x0500`）** 与 **虚拟 3 轴 RS-485 总线（`0x01 CASCADE_PID` / `0x02 HYBRID_LQR` / `0x03 ADRC`）**；支持端口 `0x14 SYNC` 多轴目标预装 + `0xFF` 广播微秒级静默齐发（R5 板端自动汇聚至唯一一次 `PC9 ARM` 上升沿）；全局 `Esc` 急停同步发送单播 + 广播 `0xFF` 联合封波。
 
@@ -103,7 +104,7 @@ flowchart LR
 | 通道 / 协议 | 对应固件源码 | 上位机实现与验证 |
 | :--- | :--- | :--- |
 | **WG-CDNP v2 协议扩展层**<br/>(端口 `0x10..0x14` + `0x0500..0x073F` 零 RAM SI 寄存器) | `WG_FOC/comm/wg_cdnp_schema.json`<br/>`WG_FOC/comm/wg_cdnp.h` / `wg_cdnp.c`<br/>`WG_FOC/scripts/gen_wg_cdnp.py` | [`wg_cdnp_defs.py`](wg_foc_studio/protocol/wg_cdnp_defs.py) / [`wg_cdnp.py`](wg_foc_studio/protocol/wg_cdnp.py)<br/>Schema 哈希 `0xB63FCCFD` 双端强一致校验，统一 4 类有感传感器枚举（SPI/线性霍尔/ABZ/开关霍尔）、`FULL_MOTOR_ID(9)` RPC、分片 BLOB+CRC16、32B 诊断与多轴广播 SYNC |
-| **WG Dual FOC R5 双轴板级适配**<br/>(`hw_rev=0x0500`, 双 MAC `0x01`/`0x02`, `PC9 ARM`) | `WG_FOC/bsp/wg_dual_r5/wg_dual_r5_app.c`<br/>`WG_FOC/bsp/wg_dual_r5/bsp_wg_dual_r5_comm.c`<br/>`WG_FOC/bsp/wg_dual_r5/bsp_wg_dual_r5_foc.c` | [`drv8323.py`](wg_foc_studio/protocol/drv8323.py) (`decode_wg_r5_board_status`) / [`virtual_bus.py`](wg_foc_studio/transport/virtual_bus.py) (`VirtualWgDualR5Transport`) / [`calib_tab.py`](wg_foc_studio/ui/widgets/calib_tab.py)<br/>按 `hw_rev=0x0500` 自动切换 R5 安全联锁诊断面板（消除 DRV8323RS 误报）、支持一键全套有感参数辨识与完整铭牌回读 |
+| **WG Dual FOC R5 双轴板级适配**<br/>(`hw_rev=0x0500`, 双 MAC `0x01`/`0x02`, `PC9 ARM`, 6 通道斜率) | `WG_FOC/bsp/wg_dual_r5/wg_dual_r5_app.c`<br/>`WG_FOC/bsp/wg_dual_r5/bsp_wg_dual_r5_{foc,comm,can,flash}.c`<br/>`WG_FOC/tools/wg_dual_r5_hil_bridge.c` | [`drv8323.py`](wg_foc_studio/protocol/drv8323.py) / [`r5_calibration.py`](wg_foc_studio/analysis/r5_calibration.py) / [`dashboard_tab.py`](wg_foc_studio/ui/widgets/dashboard_tab.py) / [`calib_tab.py`](wg_foc_studio/ui/widgets/calib_tab.py) / [`test_r5_c_firmware_hil.py`](tests/test_r5_c_firmware_hil.py)<br/>自适应 R5 联锁面板、双轴 `0x14 SYNC` 控制台、一键有感参数辨识、6 通道 DC 斜率 OLS 拟合 + C 代码导出、L0→L4 清单与真 C 固件 PTY HIL 端到端验证 |
 | **KPCD Rev4.4 主协议**<br/>(端口 `0x01`/`0x05`/`0x06`/`0x08`/`0x09`) | `WG_FOC/comm/kpcd_protocol.c`<br/>`WG_FOC/comm/kpcd_regmap.h`<br/>`WG_FOC/tests/test_kpcd_protocol.c` | [`kpcd_protocol.py`](wg_foc_studio/protocol/kpcd_protocol.py) / [`kpcd_regmap.py`](wg_foc_studio/protocol/kpcd_regmap.py)<br/>全部官方十六进制测试向量（含 IAP CRC `0xCFB0` 与未命中静音语义）逐字节 100% 向下兼容 |
 | **VOFA+ JustFloat 高速波形**<br/>(尾帧 `0x00 0x00 0x80 0x7F` + 16 路动态信号) | `WG_FOC/comm/scope.c`<br/>`WG_FOC/comm/wg_cdnp.c` (`wg_cdnp_sample_signal`) | [`vofa_scope.py`](wg_foc_studio/protocol/vofa_scope.py)<br/>支持与 `BB,...` 文本穿插时的无损解复用与残包噪声自恢复 |
 | **64 帧故障黑匣子 & DRV8323RS / R5 联锁**<br/>(PB10 CSV + `0x12 BLOB` 二进制双通道) | `WG_FOC/app/motor_app.c` (`foc_app_dump_blackbox`)<br/>`WG_FOC/protection/fault.h` (Bit0..14)<br/>`WG_FOC/bsp/cdfoc_v4_drv8323.c` | [`blackbox.py`](wg_foc_studio/protocol/blackbox.py) / [`fault_codes.py`](wg_foc_studio/protocol/fault_codes.py) / [`drv8323.py`](wg_foc_studio/protocol/drv8323.py)<br/>全 15 项故障中文排查 + 按板型自适应解码 DRV8323RS `0x00`/`0x01` 与 R5 12 项板级错误码/联锁状态位 |
